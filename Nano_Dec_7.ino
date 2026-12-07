@@ -1,0 +1,7079 @@
+#include <EEPROM.h>
+#include <stdint.h>
+#include <avr/interrupt.h>
+#include <math.h>
+#include <float.h>
+#include <string.h>
+// Set to 1 only for debugging. Serial prints create interrupts that can
+// delay the SPI ISR, so keep it 0 when the Uno runs at 1 MHz.
+#define SPI_DEBUG 0
+// ========================================
+// MAJOR 4.1 — TB6612FNG MOTOR CONFIGURATION
+// RUNS ON ARDUINO NANO
+// ========================================
+
+
+// Motor driver pins
+// ========================================
+// MAJOR 4.1 — L298N MOTOR CONFIGURATION
+// ========================================
+
+// LEFT MOTOR — CHANNEL A
+
+const uint8_t L298_ENA = 5;
+const uint8_t L298_IN1 = 2;
+const uint8_t L298_IN2 = 4;
+
+
+// RIGHT MOTOR — CHANNEL B
+
+const uint8_t L298_ENB = 6;
+const uint8_t L298_IN3 = 7;
+const uint8_t L298_IN4 = 8;
+
+
+// Software representation of driver enable.
+
+bool motorDriverEnabled = false;
+// ========================================
+// MAJOR 4.2 — PWM CALIBRATION
+// ========================================
+
+const uint8_t MOTOR_PWM_MAX = 255;
+
+const uint8_t LEFT_MOTOR_START_PWM = 160;
+const uint8_t RIGHT_MOTOR_START_PWM = 160;
+
+const uint8_t LEFT_MOTOR_TRIM = 100;
+const uint8_t RIGHT_MOTOR_TRIM = 100;
+
+
+// ========================================
+// MAJOR 4.3 — DIFFERENTIAL DRIVE LIMITS
+// ========================================
+
+// Maintain the same geometry as UNO.
+
+const float wheelTrackWidthM = 0.197f;
+const float wheelRadiusM = 0.022f;
+
+
+// Preserve original command limits.
+
+const float MOTOR_COMMAND_MAX_WHEEL_RADPS = 20.0f;
+
+const uint8_t MOTOR_COMMAND_PWM_LIMIT = 120;
+
+
+// Preserve existing motor polarities.
+
+const int8_t LEFT_MOTOR_POLARITY = 1;
+const int8_t RIGHT_MOTOR_POLARITY = 1;
+// ========================================
+// TEMPORARY TB6612 MOTOR BENCH TEST
+// ========================================
+
+const uint8_t MOTOR_BENCH_TEST_PWM = 80;
+
+const uint16_t MOTOR_BENCH_TEST_PULSE_MS = 300;
+
+bool motorBenchTestEnabled = false;
+
+bool motorBenchPulseActive = false;
+
+uint32_t motorBenchPulseStartMs = 0;
+
+
+// Forward declarations
+
+static void startMotorBenchPulse(
+    int16_t leftCommand,
+    int16_t rightCommand
+);
+
+static void stopMotorBenchPulse();
+
+static void updateMotorBenchPulse();
+// ========================================
+// MAJOR 2 — IR SENSOR CONFIGURATION
+// ========================================
+
+// STEP 2.1 — RAW ACQUISITION
+
+#define IR1_PIN A0
+#define IR2_PIN A1
+#define IR3_PIN A2
+#define IR4_PIN A3
+#define IR5_PIN A6
+#define IR6_PIN A7
+
+const uint8_t IR_SENSOR_COUNT = 6;
+
+uint16_t irRaw[IR_SENSOR_COUNT] = {
+    0, 0, 0, 0, 0, 0
+};
+
+uint16_t irNormalized[IR_SENSOR_COUNT] = {0};
+// ==========================================
+// SENSOR HEALTH — ADC RAIL MONITOR
+// ==========================================
+
+const uint16_t IR_ADC_LOW_RAIL = 0;
+const uint16_t IR_ADC_HIGH_RAIL = 1023;
+
+const uint8_t IR_SENSOR_RAIL_CONFIRM_SAMPLES = 3;
+
+// Consecutive rail observations for each sensor
+uint8_t irSensorRailCount[IR_SENSOR_COUNT] = {0};
+
+// One bit per sensor: bit 0 = IR1, bit 5 = IR6
+uint8_t irSensorFaultMask = 0;
+
+// Overall raw sensor health
+bool irSensorDataHealthy = true;
+// ==========================================
+// CONFIDENCE COMPONENT 2
+// SIGNAL STRENGTH
+// ==========================================
+
+// Signal confidence: 0–1000
+
+uint16_t irSignalConfidence = 0;
+
+// Number of sensors detecting sufficient white response
+
+uint8_t irActiveSensorCount = 0;
+// ==========================================
+// CONFIDENCE COMPONENT 3
+// SPATIAL CONSISTENCY
+// ==========================================
+
+uint16_t irSpatialConfidence = 0;
+
+uint8_t irActiveColumnCount = 0;
+
+uint8_t irActiveClusterCount = 0;
+// Indicates sufficient spatial support
+// for accepting the position measurement
+
+bool irPositionSupportValid = false;
+// ==========================================
+// IR PATTERN AMBIGUITY DETECTION
+// ==========================================
+
+bool irPatternAmbiguous = false;
+// ==========================================
+// CONFIDENCE COMPONENT 4
+// CENTRAL-PAIR CONSISTENCY
+// ==========================================
+
+uint16_t irCentralPairConfidence = 0;
+
+bool irCentralPairConfidenceValid = false;
+
+
+// Maximum normalized difference at which
+// central-pair confidence reaches zero.
+// Initial tuning parameter.
+
+const uint16_t IR_CENTER_PAIR_DIFF_LIMIT = 400;
+// ==========================================
+// IR CALIBRATION QUALITY
+// Range: 0–100
+// ==========================================
+
+uint8_t irCalibrationQuality[IR_SENSOR_COUNT] = {0};
+// ==========================================
+// MAJOR 2 — LINE POSITION ESTIMATION
+// ==========================================
+
+// Normalized reading threshold for line activation.
+// 0 = Black, 1000 = White.
+// Initial value; subject to experimental tuning.
+
+const uint16_t IR_LINE_ACTIVE_THRESHOLD = 400;
+
+// Minimum lateral columns required
+// for a trustworthy position measurement
+
+const uint8_t IR_MIN_ACTIVE_COLUMNS = 2;
+// Estimated lateral line position.
+// Unit: micrometres (um).
+// Positive = Right
+// Negative = Left
+
+int16_t irLinePositionUm = 0;
+
+
+// Total effective sensor activation weight
+
+uint16_t irLineTotalWeight = 0;
+
+
+// Indicates whether a valid position is available
+
+bool irLinePositionValid = false;
+// IR3-IR4 longitudinal asymmetry
+
+int16_t irLongitudinalBalanceUm = 0;
+
+// Difference between central sensor readings
+
+int16_t irCenterPairDifference = 0;
+
+// Both central sensors detect white line
+
+bool irCenterPairConfirmed = false;
+// ==========================================
+// STEP 2.2 — RANGE-BASED CALIBRATION
+// ==========================================
+
+const uint16_t IR_CALIBRATION_SAMPLES = 128;
+
+const uint8_t IR_CAPTURE_INTERVAL_MS = 10;
+
+const uint16_t IR_MIN_RANGE_GAP = 15;
+
+
+// EEPROM configuration
+
+const int IR_EEPROM_ADDRESS = 0;
+
+const uint16_t IR_EEPROM_MAGIC = 0x4952;
+
+const uint8_t IR_EEPROM_VERSION = 1;
+
+
+// ==========================================
+// CALIBRATION DATA STRUCTURE
+// ==========================================
+
+struct IRCalibrationRecord {
+
+    uint16_t magic;
+    uint8_t version;
+
+    uint16_t blackMin[IR_SENSOR_COUNT];
+    uint16_t blackMax[IR_SENSOR_COUNT];
+
+    uint16_t whiteMin[IR_SENSOR_COUNT];
+    uint16_t whiteMax[IR_SENSOR_COUNT];
+
+    uint16_t checksum;
+};
+
+
+IRCalibrationRecord irCalibration = {};
+
+
+// ==========================================
+// CALIBRATION STATUS
+// ==========================================
+
+bool irCalibrationValid = false;
+
+bool irCalibrationMode = false;
+
+bool irWhiteCaptured = false;
+
+bool irBlackCaptured = false;
+
+// ========================================
+// IR SAMPLING SCHEDULER
+// ========================================
+
+const uint32_t IR_SAMPLE_PERIOD_US = 10000UL;  // 100 Hz
+
+const uint32_t IR_PRINT_PERIOD_US = 100000UL;  // 10 Hz
+
+uint32_t lastIRSampleUs = 0;
+
+uint32_t lastIRPrintUs = 0;
+
+bool irSampleAvailable = false;
+// Temporary functions so this initial sketch can compile.
+// ========================================
+// SPI COMMUNICATION — NANO SLAVE
+// INITIAL LINK TEST
+// ========================================
+
+const uint8_t SPI_TEST_PACKET[] = {
+    0xA5,
+    0x5A,
+    0x01,
+    0xC3,
+    0x3C,
+    0x7E
+};
+
+const uint8_t SPI_TEST_PACKET_SIZE =
+    sizeof(SPI_TEST_PACKET);
+const uint8_t SPI_REQUEST_BYTE = 0xA5;
+
+volatile uint8_t spiTxIndex = 0;
+volatile bool spiSendingPacket = false;
+volatile bool spiTxFrameComplete = false;
+// ==========================================
+// MAJOR 2.8 — UNO COMMAND RECEPTION
+// ==========================================
+
+const uint8_t SPI_COMMAND_FRAME_SIZE = 10;
+const uint8_t SPI_COMMAND_PACKET_HEADER = 0xC3;
+
+// ==========================================
+// UNO -> NANO COMMAND TYPES
+// ==========================================
+
+enum SPICommandType : uint8_t {
+
+    SPI_CMD_NONE = 0,
+
+    SPI_CMD_EVENT_RECEIVED = 1,
+
+    SPI_CMD_EXECUTION_ACCEPTED = 2,
+
+    SPI_CMD_EXECUTION_STARTED = 3,
+
+    SPI_CMD_EXECUTION_COMPLETED = 4,
+
+    SPI_CMD_COMPLETION_ACKNOWLEDGED = 5,
+
+    SPI_CMD_MOTION_STATUS_UPDATE = 6
+};
+enum SPIExecutionStatus : uint8_t {
+
+    SPI_EXECUTION_NONE = 0,
+    SPI_EXECUTION_ACCEPTED = 1,
+    SPI_EXECUTION_RUNNING = 2,
+    SPI_EXECUTION_COMPLETED = 3,
+    SPI_EXECUTION_FAILED = 4
+};
+
+enum SPIMotionStatus : uint8_t {
+
+    SPI_MOTION_UNKNOWN = 0,
+    SPI_MOTION_STOPPED = 1,
+    SPI_MOTION_FORWARD = 2,
+    SPI_MOTION_REVERSE = 3,
+    SPI_MOTION_TURNING = 4,
+    SPI_MOTION_RECOVERING = 5
+};
+// ==========================================
+// COMMAND FRAME BYTE OFFSETS
+// ==========================================
+
+enum SPICommandByte : uint8_t {
+
+    SPI_CMD_BYTE_HEADER = 0,
+    SPI_CMD_BYTE_VERSION = 1,
+    SPI_CMD_BYTE_SEQUENCE = 2,
+    SPI_CMD_BYTE_TYPE = 3,
+
+    SPI_CMD_BYTE_JUNCTION_ID_LOW = 4,
+    SPI_CMD_BYTE_JUNCTION_ID_HIGH = 5,
+
+    SPI_CMD_BYTE_EXECUTION_STATUS = 6,
+    SPI_CMD_BYTE_MOTION_STATUS = 7,
+
+    SPI_CMD_BYTE_FLAGS = 8,
+    SPI_CMD_BYTE_CRC = 9
+};
+const uint8_t SPI_COMMAND_CRC_INDEX =
+    SPI_COMMAND_FRAME_SIZE - 1;
+volatile uint8_t spiRxCommandBuffer[
+    SPI_COMMAND_FRAME_SIZE
+] = {};
+
+volatile uint8_t spiRxIndex = 0;
+
+volatile uint8_t spiRxFrameLength = 0;
+
+volatile bool spiCommandFrameReady = false;
+
+volatile bool spiRxOverflow = false;
+volatile bool spiRxAccepting = false;
+volatile bool spiRxTransactionComplete = false;
+// ========================================
+// STAGE 3 — MOTOR COMMAND SPI RECEIVER
+// ========================================
+
+
+// Dedicated motor request byte
+
+const uint8_t SPI_MOTOR_REQUEST_BYTE = 0xA6;
+
+
+// Motor packet definition
+
+const uint8_t SPI_MOTOR_PACKET_HEADER = 0xD6;
+
+const uint8_t SPI_MOTOR_PACKET_VERSION = 1;
+
+const uint8_t SPI_MOTOR_PACKET_SIZE = 13;
+static_assert(
+    sizeof(float) == 4,
+    "Motor SPI requires 32-bit float"
+);
+const uint8_t SPI_MOTOR_PACKET_CRC_INDEX = 12;
+
+
+// Motor command modes
+
+enum SPIMotorMode : uint8_t {
+
+    SPI_MOTOR_MODE_STOP = 0,
+
+    SPI_MOTOR_MODE_RUN = 1
+};
+
+
+// ========================================
+// MOTOR PACKET RECEIVE BUFFER
+// ========================================
+
+volatile uint8_t spiMotorRxBuffer[
+    SPI_MOTOR_PACKET_SIZE
+] = {};
+
+volatile uint8_t spiMotorRxIndex = 0;
+
+volatile bool spiMotorCommandFrameReady = false;
+
+volatile bool spiMotorRxOverflow = false;
+
+
+// Distinguish motor transactions from
+// existing telemetry/lifecycle transactions.
+
+volatile bool spiMotorTransactionSelected = false;
+
+volatile bool spiReceivingMotorPacket = false;
+
+
+// ========================================
+// MOTOR COMMAND WATCHDOG
+// ========================================
+
+const uint32_t MOTOR_COMMAND_TIMEOUT_US = 50000UL;
+
+
+// ========================================
+// LAST ACCEPTED MOTOR COMMAND
+// ========================================
+
+bool motorCommandSequenceInitialized = false;
+
+bool motorCommandRunning = false;
+
+uint8_t motorLastAcceptedSequence = 0;
+
+uint8_t motorLastAcceptedMode = SPI_MOTOR_MODE_STOP;
+
+float motorLastAcceptedForwardVelocity = 0.0f;
+
+float motorLastAcceptedYawRate = 0.0f;
+
+uint32_t motorLastValidCommandUs = 0;
+// ========================================
+// TEMPORARY IR DATA TRANSMISSION
+// ========================================
+
+// Total packet size:
+// Header (1) + Sequence (1)
+// + Six sensors (12) + Checksum (1)
+
+// ==========================================
+// MAJOR 2.8 — TELEMETRY FRAME V1
+// ==========================================
+
+const uint8_t SPI_PROTOCOL_VERSION = 1;
+
+const uint8_t SPI_IR_PACKET_SIZE = 19;
+
+const uint8_t SPI_IR_PACKET_HEADER = 0x5A;
+
+uint8_t spiLastAcceptedCommandSequence = 0;
+bool spiHasAcceptedCommandSequence = false;
+// Double transmission buffers
+// Two buffers prevent data from being
+// modified while SPI is transmitting.
+
+volatile uint8_t spiIrTxBuffer[2][SPI_IR_PACKET_SIZE] = {};
+
+volatile uint8_t spiActiveBuffer = 0;
+
+volatile uint8_t spiSendingBufferIndex = 0;
+// ==========================================
+// COMBINED IR CONFIDENCE
+// ==========================================
+
+uint16_t irCalibrationConfidence = 0;
+
+uint16_t irCombinedConfidence = 0;
+
+// Indicates that a measurement was successfully
+// calculated using valid calibration and sensor data.
+
+bool irMeasurementValid = false;
+// Packet sequence counter
+uint8_t spiSequence = 0;
+// ==========================================
+// MAJOR 2 — LINE STATE CLASSIFICATION
+// ==========================================
+
+enum IRLineState : uint8_t {
+    IR_STATE_CALIBRATION_INVALID = 0,
+    IR_STATE_LINE_LOST,
+    IR_STATE_INSUFFICIENT_SUPPORT,
+    IR_STATE_AMBIGUOUS,
+    IR_STATE_POSITION_INVALID,
+    IR_STATE_CENTERED,
+    IR_STATE_LINE_LEFT,
+    IR_STATE_LINE_RIGHT,
+    IR_STATE_SENSOR_FAULT = 8,
+    IR_STATE_LINE_LOSS_PENDING = 9
+};
+
+// ==========================================
+// ABRUPT LINE-LOSS REJECTION
+// ==========================================
+
+const uint8_t IR_LINE_LOSS_CONFIRM_SAMPLES = 3;
+
+uint8_t irConsecutiveLineLossCount = 0;
+// Current classified line state
+IRLineState irLineState =
+    IR_STATE_CALIBRATION_INVALID;
+    // ==========================================
+// DEAD-END RECOVERY STATE MACHINE
+// ==========================================
+
+enum IRDeadEndRecoveryState : uint8_t {
+
+    IR_DEAD_END_IDLE = 0,
+
+    IR_DEAD_END_CONFIRMED,
+
+    IR_DEAD_END_REVERSE_SEARCH,
+
+    IR_DEAD_END_LINE_REACQUIRED,
+
+    IR_DEAD_END_U_TURN,
+
+    IR_DEAD_END_COMPLETE
+};
+IRDeadEndRecoveryState irDeadEndRecoveryState =
+    IR_DEAD_END_IDLE;
+
+// Dead-end detection is armed only after
+// the robot has successfully tracked a line.
+
+bool irDeadEndDetectionArmed = false;
+
+// Consecutive valid observations during
+// reverse line reacquisition.
+
+uint8_t irDeadEndReacquireCount = 0;
+uint8_t irDeadEndLineLossCount = 0;
+const uint8_t IR_DEAD_END_REACQUIRE_SAMPLES = 3;
+    // ==========================================
+// MAJOR 2 — ONE-SECOND IR TEMPORAL MEMORY
+// ==========================================
+
+// One snapshot every 20 milliseconds
+// 50 snapshots = 1 second
+
+const uint8_t IR_HISTORY_LENGTH = 50;
+
+const uint16_t IR_HISTORY_INTERVAL_MS = 20;
+
+
+// ==========================================
+// HISTORY ENTRY
+// ==========================================
+
+struct IRHistoryEntry {
+
+    // Position in micrometres
+    // Valid measurements only
+
+    int16_t positionUm;
+
+    // Previous classified state
+
+    uint8_t lineState;
+
+    // Compressed confidence: 0–255
+
+    uint8_t confidence;
+    uint8_t activeSensorMask;
+};
+
+
+// ==========================================
+// CIRCULAR HISTORY BUFFER
+// ==========================================
+
+IRHistoryEntry irHistory[IR_HISTORY_LENGTH];
+
+
+// Current writing position
+
+uint8_t irHistoryWriteIndex = 0;
+
+
+// Number of populated entries
+
+uint8_t irHistoryCount = 0;
+
+
+// Last history storage time
+
+uint32_t irHistoryLastStoreMs = 0;
+// ==========================================
+// TEMPORAL MEMORY — LAST VALID OBSERVATION
+// ==========================================
+
+// Last trustworthy line position
+int16_t irLastValidPositionUm = 0;
+
+// Last trustworthy line state
+uint8_t irLastValidLineState =
+    IR_STATE_CALIBRATION_INVALID;
+
+// Original confidence before ageing
+uint16_t irLastValidOriginalConfidence = 0;
+
+// Actual timestamp of last valid observation
+uint32_t irLastValidTimestampMs = 0;
+
+// Indicates whether a valid observation exists
+bool irLastValidObservationStored = false;
+
+
+// ==========================================
+// TEMPORAL MEMORY — RETRIEVAL OUTPUTS
+// ==========================================
+
+uint32_t irHistoryLastValidAgeMs = 0;
+
+uint16_t irHistoryOriginalConfidence = 0;
+
+bool irHistoryObservationFresh = false;
+// ==========================================
+// TEMPORAL MEMORY — RETRIEVED OBSERVATION
+// ==========================================
+
+bool irHistoryValidAvailable = false;
+
+int16_t irHistoryLastValidPositionUm = 0;
+
+IRLineState irHistoryLastValidState =
+    IR_STATE_CALIBRATION_INVALID;
+
+uint16_t irHistoryLastValidConfidence = 0;
+
+
+    // Candidate state awaiting confirmation
+// ==========================================
+// HISTORICAL POSITION TREND ESTIMATION
+// ==========================================
+
+const uint8_t IR_TREND_WINDOW_SAMPLES = 10;
+
+const uint8_t IR_TREND_MIN_VALID_SAMPLES = 4;
+
+// Estimated lateral position change per second
+float irPositionTrendUmPerSecond = 0.0f;
+
+// Indicates whether trend estimation is reliable
+bool irPositionTrendValid = false;
+
+// Number of valid observations used
+uint8_t irPositionTrendSampleCount = 0;
+IRLineState irCandidateLineState =
+    IR_STATE_CALIBRATION_INVALID;
+
+// Number of consecutive matching observations
+
+uint8_t irCandidateStateCount = 0;
+// Position deadband
+
+// Initial tolerance: +/- 5 mm
+// ==========================================
+// LINE-STATE HYSTERESIS PARAMETERS
+// ==========================================
+
+// Threshold to enter LEFT or RIGHT state
+const int16_t IR_POSITION_ENTER_THRESHOLD_UM = 6500;
+
+// Threshold to return to CENTERED state
+const int16_t IR_POSITION_EXIT_THRESHOLD_UM = 3500;
+
+// Consecutive samples required for confirmation
+const uint8_t IR_STATE_CONFIRM_SAMPLES = 3;
+uint8_t irCurrentSensorMask = 0;
+// ==========================================
+// MAJOR 2.7 — PATH EVENT CLASSIFICATION
+// ==========================================
+
+enum IRPathEvent : uint8_t {
+
+    IR_PATH_EVENT_NONE = 0,
+
+    // Initial pattern: B,W,W,W,W,W
+    // Could represent Straight + Right
+    // or an approaching sharp-right event.
+    IR_PATH_EVENT_STRAIGHT_RIGHT_CANDIDATE,
+
+    // Subsequent pattern: B,B,B,W,B,B
+    // Confirms the right-turn event.
+    IR_PATH_EVENT_RIGHT_TURN_CONFIRMED,
+        // Left branch detection
+    IR_PATH_EVENT_LEFT_AVAILABLE_CANDIDATE = 3,
+
+    IR_PATH_EVENT_LEFT_AVAILABLE_CONFIRMED = 4,
+     IR_PATH_EVENT_STRAIGHT_RIGHT_CONFIRMED =5,
+
+};
+
+// Current path event
+IRPathEvent irPathEvent = IR_PATH_EVENT_NONE;
+// ==========================================
+// PATH EVENT CAPTURE AND LATCHING
+// ==========================================
+
+// Indicates an event has been confirmed and preserved
+bool irPathEventLatched = false;
+
+// Sensor pattern at the moment of confirmation
+uint8_t irPathEventCaptureMask = 0;
+
+// Timestamp of the confirmed event
+uint32_t irPathEventTimestampUs = 0;
+// ==========================================
+// PATH EVENT CANDIDATE CONTEXT
+// ==========================================
+
+// State immediately before candidate detection
+IRLineState irPathCandidateEntryLineState =
+    IR_STATE_CALIBRATION_INVALID;
+
+// Original sensor mask that initiated the candidate
+uint8_t irPathCandidateStartMask = 0;
+
+// Time at which the candidate was first detected
+uint32_t irPathCandidateStartedUs = 0;
+// Candidate expiry and re-arming
+bool irPathCandidateRearmRequired = false;
+
+uint8_t irPathExpiredCandidateMask = 0;
+
+// Diagnostic: records whether the last candidate expired
+bool irPathCandidateTimedOut = false;
+// Maximum time allowed for candidate confirmation
+// Provisional value; tune after hardware testing.
+const uint32_t IR_PATH_CANDIDATE_TIMEOUT_US = 10000000UL;
+// ==========================================
+// TEMPORAL PATH-PATTERN TRACKING
+// ==========================================
+
+// Previous six-sensor activation pattern
+uint8_t irPreviousSensorMask = 0;
+
+// Indicates whether a previous pattern exists
+bool irPreviousSensorMaskValid = false;
+// ==========================================
+// PATH EVENT REFERENCE MASKS
+// Bit 0 = IR1; Bit 5 = IR6
+// ==========================================
+// B,W,W,W,W,B
+// ==========================================
+// MAJOR 2.7 — PATH EVENT REFERENCE MASKS
+// Bit 0 = IR1; Bit 5 = IR6
+// ==========================================
+
+// Normal centred line: B,W,W,W,W,B
+const uint8_t IR_MASK_CENTERED = 0x1E;
+
+// Right-aligned reference patterns:
+// W,W,W,W,B,B
+const uint8_t IR_MASK_RIGHT_ALIGNED_1 = 0x0F;
+
+// W,W,B,B,B,B
+const uint8_t IR_MASK_RIGHT_ALIGNED_2 = 0x03;
+
+// Left-turn candidate: W,W,W,W,W,B
+const uint8_t IR_MASK_LEFT_CANDIDATE = 0x1F;
+
+// Straight + Right candidate: B,W,W,W,W,W
+const uint8_t IR_MASK_STRAIGHT_RIGHT = 0x3E;
+
+// Shared confirmation pattern: B,B,B,W,B,B
+const uint8_t IR_MASK_TURN_CONFIRM = 0x08;
+
+// Full junction candidate: W,W,W,W,W,W
+const uint8_t IR_MASK_FULL_JUNCTION = 0x3F;
+// ==========================================
+// JUNCTION PERCEPTION — SPATIAL EVIDENCE
+// ==========================================
+
+bool irLeftLateralEvidence = false;
+
+bool irFrontCenterEvidence = false;
+
+bool irRearCenterEvidence = false;
+
+bool irRightLateralEvidence = false;
+enum IRJunctionType : uint8_t {
+    IR_JUNCTION_NONE = 0,
+    IR_JUNCTION_CORNER,
+    IR_JUNCTION_T,
+    IR_JUNCTION_CROSS,
+    IR_JUNCTION_UNKNOWN
+};
+// ==========================================
+// JUNCTION DETECTION STATE MACHINE
+// ==========================================
+
+enum IRJunctionState : uint8_t {
+
+    IR_JUNCTION_STATE_NONE = 0,
+
+    // Shared initial pattern: 0x3F
+    IR_JUNCTION_STATE_CANDIDATE,
+
+    // Robot has started slight forward overshoot
+    IR_JUNCTION_STATE_OVERRUN,
+
+    // Three healthy all-black observations
+    // without straight-line reacquisition
+    IR_JUNCTION_STATE_T_CONFIRMED,
+
+    // Straight line reacquired after overshoot
+    IR_JUNCTION_STATE_CROSS_CONFIRMED,
+
+    // Final LSRB decision has been preserved
+    IR_JUNCTION_STATE_DECISION_LATCHED
+};
+enum IRJunctionExit : uint8_t {
+    IR_JUNCTION_EXIT_NONE     = 0x00,
+    IR_JUNCTION_EXIT_LEFT     = 0x01,
+    IR_JUNCTION_EXIT_STRAIGHT = 0x02,
+    IR_JUNCTION_EXIT_RIGHT    = 0x04
+};
+IRJunctionType irJunctionType = IR_JUNCTION_NONE;
+IRJunctionExit irJunctionSelectedDirection =IR_JUNCTION_EXIT_NONE;
+uint8_t irJunctionAvailableExits = IR_JUNCTION_EXIT_NONE;
+uint8_t irStraightRightCenteredCount = 0;
+// ==========================================
+// MAJOR 2.7 — JUNCTION STATE TRACKING
+// ==========================================
+
+// Current junction-detection state
+IRJunctionState irJunctionState =
+    IR_JUNCTION_STATE_NONE;
+
+// Consecutive observations for junction detection
+uint8_t irJunctionCandidateCount = 0;
+
+// Consecutive healthy all-black observations
+uint8_t irJunctionLineLossCount = 0;
+
+// Consecutive healthy centred-line observations
+// after junction overrun begins
+uint8_t irJunctionStraightReacquireCount = 0;
+
+// Sensor pattern that initiated junction detection
+uint8_t irJunctionCaptureMask = 0;
+
+// Sensor pattern immediately preceding junction detection
+uint8_t irJunctionEntryMask = 0;
+
+// Junction candidate detection timestamp
+uint32_t irJunctionCandidateStartedUs = 0;
+
+// Start of the slight-overrun observation phase
+uint32_t irJunctionOverrunStartedUs = 0;
+
+// Junction confirmation timestamp
+uint32_t irJunctionConfirmedAtUs = 0;
+
+// Consecutive observations required for confirmation
+const uint8_t IR_JUNCTION_CONFIRM_SAMPLES = 3;
+// Maximum lateral offset accepted for
+// Cross-junction straight-line reacquisition.
+
+const int16_t IR_JUNCTION_CROSS_REACQUIRE_MAX_OFFSET_UM =12500;
+// ==========================================
+// MAJOR 2.7 — JUNCTION MEMORY LIFECYCLE
+// ==========================================
+
+enum IRJunctionLifecycle : uint8_t {
+
+    IR_JUNCTION_LIFECYCLE_IDLE = 0,
+
+    // Junction has been detected
+    IR_JUNCTION_LIFECYCLE_DETECTED,
+
+    // T/Cross topology is being established
+    IR_JUNCTION_LIFECYCLE_OVERRUN_OBSERVATION,
+
+    // Junction topology has been confirmed
+    IR_JUNCTION_LIFECYCLE_CLASSIFIED,
+
+    // LSRB decision has been stored
+    IR_JUNCTION_LIFECYCLE_DECISION_READY,
+
+    // Robot needs to recover the same junction
+    IR_JUNCTION_LIFECYCLE_RECOVERY_REQUIRED,
+
+    // Recovery is currently underway
+    IR_JUNCTION_LIFECYCLE_RECOVERY_IN_PROGRESS,
+
+    // UNO has started executing the selected turn
+    IR_JUNCTION_LIFECYCLE_EXECUTING,
+
+    // Physical turn has completed
+    IR_JUNCTION_LIFECYCLE_COMPLETED,
+
+    // UNO has acknowledged completion
+    IR_JUNCTION_LIFECYCLE_ACKNOWLEDGED
+};
+
+// ==========================================
+// JUNCTION MEMORY — EVENT SOURCE
+// ==========================================
+
+enum IRJunctionRecordSource : uint8_t {
+
+    IR_JUNCTION_RECORD_SOURCE_NONE = 0,
+
+    // Created by the 0x3F T/Cross classifier
+    IR_JUNCTION_RECORD_SOURCE_FULL_JUNCTION,
+
+    // Created by confirmed IRPathEvent
+    IR_JUNCTION_RECORD_SOURCE_PATH_EVENT
+};
+// ==========================================
+// ACTIVE JUNCTION MEMORY STRUCTURE
+// ==========================================
+
+struct IRJunctionRecord {
+    // Source of the stored navigation event
+IRJunctionRecordSource source;
+
+// Original confirmed path event, when applicable
+IRPathEvent pathEvent;
+    // Unique identifier for each junction
+    uint16_t junctionId;
+
+    // Sensor context at junction entry
+    uint8_t entryMask;
+
+    // Original junction detection pattern
+    uint8_t captureMask;
+
+    // Confirmed junction topology
+    IRJunctionType junctionType;
+
+    // Confirmed available exits
+    uint8_t availableExits;
+
+    // Stored LSRB decision
+    IRJunctionExit selectedDirection;
+
+    // Important timestamps
+    uint32_t detectedAtUs;
+    uint32_t overrunStartedAtUs;
+    uint32_t classifiedAtUs;
+    uint32_t decisionAtUs;
+    uint32_t executionCompletedAtUs;
+
+    // Current lifecycle state
+    IRJunctionLifecycle lifecycle;
+
+    // Junction-management flags
+    bool active;
+    bool recoveryRequired;
+    bool turnCommandSent;
+    bool turnExecutionComplete;
+    bool completionAcknowledged;
+};
+
+
+// ==========================================
+// ACTIVE JUNCTION RECORD
+// ==========================================
+
+// Only one active junction is maintained at a time.
+IRJunctionRecord irActiveJunction = {};
+// Next junction identifier
+uint16_t irNextJunctionId = 1;
+#if SPI_DEBUG
+volatile uint16_t spiIsrCount = 0;
+#endif
+
+void acquireIRRaw() {
+
+    irRaw[0] = analogRead(IR1_PIN);
+
+    irRaw[1] = analogRead(IR2_PIN);
+
+    irRaw[2] = analogRead(IR3_PIN);
+
+    irRaw[3] = analogRead(IR4_PIN);
+
+    irRaw[4] = analogRead(IR5_PIN);
+
+    irRaw[5] = analogRead(IR6_PIN);
+}
+// ==========================================
+// UPDATE RAW SENSOR HEALTH
+// ==========================================
+
+void updateIRSensorHealth() {
+
+    uint8_t faultMask = 0;
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        bool atElectricalRail =
+            (irRaw[i] <= IR_ADC_LOW_RAIL) ||
+            (irRaw[i] >= IR_ADC_HIGH_RAIL);
+
+        if (atElectricalRail) {
+
+            if (irSensorRailCount[i] <
+                IR_SENSOR_RAIL_CONFIRM_SAMPLES) {
+
+                irSensorRailCount[i]++;
+            }
+        }
+
+        else {
+
+            // A normal reading resets the consecutive count
+            irSensorRailCount[i] = 0;
+        }
+
+        if (irSensorRailCount[i] >=
+            IR_SENSOR_RAIL_CONFIRM_SAMPLES) {
+
+            faultMask |= (1U << i);
+        }
+    }
+
+    irSensorFaultMask = faultMask;
+
+    irSensorDataHealthy = (faultMask == 0);
+}
+// ==========================================
+// MAJOR 2 — IR SENSOR NORMALISATION
+// Output: 0 (BLACK) to 1000 (WHITE)
+// ==========================================
+
+bool normalizeIRReadings() {
+
+    // Calibration must be loaded and valid
+    if (!irCalibrationValid) {
+
+        for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+            irNormalized[i] = 0;
+        }
+
+        return false;
+    }
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        uint16_t raw = irRaw[i];
+
+        uint16_t whiteMin = irCalibration.whiteMin[i];
+        uint16_t whiteMax = irCalibration.whiteMax[i];
+
+        uint16_t blackMin = irCalibration.blackMin[i];
+        uint16_t blackMax = irCalibration.blackMax[i];
+
+        uint16_t score = 0;
+
+
+        // ==================================
+        // CASE 1: WHITE ADC < BLACK ADC
+        // ==================================
+
+        if (blackMin > whiteMax) {
+
+            if (raw <= whiteMax) {
+
+                score = 1000;
+            }
+
+            else if (raw >= blackMin) {
+
+                score = 0;
+            }
+
+            else {
+
+                uint32_t numerator =
+                    (uint32_t)(blackMin - raw) * 1000UL;
+
+                uint16_t denominator =
+                    blackMin - whiteMax;
+
+                score = numerator / denominator;
+            }
+        }
+
+
+        // ==================================
+        // CASE 2: BLACK ADC < WHITE ADC
+        // ==================================
+
+        else if (blackMax < whiteMin) {
+
+            if (raw <= blackMax) {
+
+                score = 0;
+            }
+            else if (raw >= whiteMin) {
+
+                score = 1000;
+            }
+            else {
+                uint32_t numerator =
+                    (uint32_t)(raw - blackMax) * 1000UL;
+
+                uint16_t denominator =
+                    whiteMin - blackMax;
+
+                score = numerator / denominator;
+            }
+        }
+        // ==================================
+        // INVALID CALIBRATION RANGE
+        // ==================================
+
+        else {
+
+            irCalibrationValid = false;
+
+            for (uint8_t j = 0; j < IR_SENSOR_COUNT; j++) {
+                irNormalized[j] = 0;
+            }
+
+            return false;
+        }
+        // Store normalized reading
+        irNormalized[i] = score;
+    }
+
+    return true;
+}
+// ==========================================
+// MAJOR 2 — GEOMETRY-AWARE LINE POSITION
+// Uses all six IR sensors
+// ==========================================
+
+
+// ==========================================
+// MAJOR 2 — CORRECTED GEOMETRY-AWARE
+// LINE POSITION ESTIMATION
+// All six sensors included
+// IR3 and IR4 treated as one lateral column
+// ==========================================
+
+bool estimateIRLinePosition() {
+
+    // Check calibration
+    if (!irCalibrationValid) {
+
+        irLinePositionValid = false;
+        irLinePositionUm = 0;
+        irLineTotalWeight = 0;
+
+        return false;
+    }
+
+    // ======================================
+    // STEP 1: CALCULATE ACTIVATION WEIGHTS
+    // ======================================
+
+    uint16_t w1 = 0;
+    uint16_t w2 = 0;
+    uint16_t w3 = 0;
+    uint16_t w4 = 0;
+    uint16_t w5 = 0;
+    uint16_t w6 = 0;
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        uint16_t reading = irNormalized[i];
+
+        uint16_t weight = 0;
+
+        if (reading > IR_LINE_ACTIVE_THRESHOLD) {
+            weight = reading - IR_LINE_ACTIVE_THRESHOLD;
+        }
+
+        switch (i) {
+
+            case 0: w1 = weight; break;
+            case 1: w2 = weight; break;
+            case 2: w3 = weight; break;
+            case 3: w4 = weight; break;
+            case 4: w5 = weight; break;
+            case 5: w6 = weight; break;
+        }
+    }
+
+    // ======================================
+    // STEP 2: EFFECTIVE LATERAL WEIGHT
+    // ======================================
+
+    // IR3 and IR4 occupy the same lateral position.
+    // Their average represents the central column.
+
+    // Multiply the other weights by 2 to avoid
+    // losing precision through integer averaging.
+
+    uint16_t lateralWeightSum2 =
+        2UL * w1 +
+        2UL * w2 +
+        w3 + w4 +
+        2UL * w5 +
+        2UL * w6;
+
+    // Separate sum for longitudinal calculations
+    const uint16_t allSensorWeight =
+        w1 + w2 + w3 + w4 + w5 + w6;
+
+    irLineTotalWeight =
+        (lateralWeightSum2 + 1U) / 2U;
+
+    // ======================================
+    // STEP 3: CENTRAL SENSOR INFORMATION
+    // ======================================
+
+    irCenterPairConfirmed =
+        (irNormalized[2] > IR_LINE_ACTIVE_THRESHOLD) &&
+        (irNormalized[3] > IR_LINE_ACTIVE_THRESHOLD);
+
+    irCenterPairDifference =
+        (int16_t)irNormalized[2] -
+        (int16_t)irNormalized[3];
+
+    // ======================================
+    // STEP 4: VALIDITY CHECK
+    // ======================================
+
+    if (lateralWeightSum2 == 0 ||
+        allSensorWeight == 0) {
+
+        irLinePositionValid = false;
+
+        irLinePositionUm = 0;
+        irLongitudinalBalanceUm = 0;
+
+        return false;
+    }
+
+    // ======================================
+    // STEP 5: LATERAL WEIGHTED CENTROID
+    // ======================================
+
+    // Coordinates in micrometres:
+    //
+    // IR1 = -25000
+    // IR2 = -12500
+    // IR3 =      0
+    // IR4 =      0
+    // IR5 = +12500
+    // IR6 = +25000
+
+    int32_t lateralSum2 = 0;
+
+    lateralSum2 -= 50000L * w1;
+    lateralSum2 -= 25000L * w2;
+
+    // IR3 and IR4 contribute zero to lateral numerator.
+
+    lateralSum2 += 25000L * w5;
+    lateralSum2 += 50000L * w6;
+
+    irLinePositionUm =
+        (int16_t)(lateralSum2 /
+                  (int32_t)lateralWeightSum2);
+
+    // ======================================
+    // STEP 6: LONGITUDINAL ASYMMETRY
+    // ======================================
+
+    // IR3: +6250 um
+    // IR4: -6250 um
+    //
+    // Other sensors: 0 um longitudinal offset
+
+    int32_t longitudinalSum =
+        6250L * ((int32_t)w3 - (int32_t)w4);
+
+    irLongitudinalBalanceUm =
+        (int16_t)(longitudinalSum /
+                  (int32_t)allSensorWeight);
+
+    // ======================================
+    // STEP 7: VALID ESTIMATE
+    // ======================================
+
+    irLinePositionValid = true;
+
+    return true;
+}
+
+// ==========================================
+// CONFIDENCE COMPONENT 2
+// SIGNAL-STRENGTH CONFIDENCE
+// ==========================================
+
+bool calculateIRSignalConfidence() {
+
+    // Reset previous results
+    irSignalConfidence = 0;
+    irActiveSensorCount = 0;
+
+    // Require valid calibration and position
+    if (!irCalibrationValid ||
+        !irLinePositionValid) {
+
+        return false;
+    }
+
+    uint32_t totalActivation = 0;
+
+    // Available activation range:
+    // 1000 - 400 = 600
+
+    const uint16_t maxActivation =
+        1000U - IR_LINE_ACTIVE_THRESHOLD;
+
+
+    // ======================================
+    // CALCULATE ACTIVE SENSOR STRENGTH
+    // ======================================
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        uint16_t reading = irNormalized[i];
+
+        if (reading > IR_LINE_ACTIVE_THRESHOLD) {
+
+            uint16_t activation =
+                reading - IR_LINE_ACTIVE_THRESHOLD;
+
+            totalActivation += activation;
+
+            irActiveSensorCount++;
+        }
+    }
+
+
+    // ======================================
+    // NO ACTIVE SENSORS
+    // ======================================
+
+    if (irActiveSensorCount == 0) {
+
+        return false;
+    }
+
+
+    // ======================================
+    // CALCULATE AVERAGE ACTIVATION
+    // ======================================
+
+    uint32_t averageActivation =
+        totalActivation / irActiveSensorCount;
+
+
+    // ======================================
+    // CONVERT TO 0–1000 CONFIDENCE
+    // ======================================
+
+    uint32_t score =
+        (averageActivation * 1000UL) /
+        maxActivation;
+
+
+    // Clamp output
+    if (score > 1000) {
+        score = 1000;
+    }
+
+    irSignalConfidence = (uint16_t)score;
+
+    return true;
+}
+
+// ==========================================
+// CONFIDENCE COMPONENT 3
+// SPATIAL-CONSISTENCY CONFIDENCE
+// ==========================================
+
+
+// ==========================================
+// CONFIDENCE COMPONENT 3
+// SPATIAL CONSISTENCY + MINIMUM SUPPORT
+// ==========================================
+
+bool calculateIRSpatialConfidence() {
+
+    // Reset previous results
+    irSpatialConfidence = 0;
+    irActiveColumnCount = 0;
+    irActiveClusterCount = 0;
+    irPositionSupportValid = false;
+
+    // Require valid calibration and position
+    if (!irCalibrationValid ||
+        !irLinePositionValid) {
+
+        return false;
+    }
+
+    // ======================================
+    // STEP 1: DEFINE FIVE LATERAL COLUMNS
+    // ======================================
+
+    bool activeColumns[5] = {
+
+        irNormalized[0] > IR_LINE_ACTIVE_THRESHOLD,
+
+        irNormalized[1] > IR_LINE_ACTIVE_THRESHOLD,
+
+        (irNormalized[2] > IR_LINE_ACTIVE_THRESHOLD ||
+         irNormalized[3] > IR_LINE_ACTIVE_THRESHOLD),
+
+        irNormalized[4] > IR_LINE_ACTIVE_THRESHOLD,
+
+        irNormalized[5] > IR_LINE_ACTIVE_THRESHOLD
+    };
+
+    // ======================================
+    // STEP 2: COUNT COLUMNS AND CLUSTERS
+    // ======================================
+
+    bool previousActive = false;
+
+    for (uint8_t i = 0; i < 5; i++) {
+
+        if (activeColumns[i]) {
+
+            irActiveColumnCount++;
+
+            if (!previousActive) {
+                irActiveClusterCount++;
+            }
+
+            previousActive = true;
+        }
+        else {
+            previousActive = false;
+        }
+    }
+
+    // ======================================
+    // STEP 3: CHECK MINIMUM SUPPORT
+    // ======================================
+
+    if (irActiveColumnCount == 0) {
+        return false;
+    }
+
+    irPositionSupportValid =
+        (irActiveColumnCount >= IR_MIN_ACTIVE_COLUMNS);
+
+    // ======================================
+    // STEP 4: COLUMN SUPPORT SCORE
+    // ======================================
+
+    uint16_t supportScore =
+
+        (irActiveColumnCount >= 3)
+
+        ? 1000
+
+        : ((uint32_t)irActiveColumnCount * 1000UL) / 3;
+
+    // ======================================
+    // STEP 5: SPATIAL CONTINUITY SCORE
+    // ======================================
+
+    uint16_t continuityScore = 0;
+
+    if (irActiveClusterCount == 1) {
+        continuityScore = 1000;
+    }
+    else if (irActiveClusterCount == 2) {
+        continuityScore = 350;
+    }
+    else {
+        continuityScore = 0;
+    }
+
+    // ======================================
+    // STEP 6: COMBINED SPATIAL SCORE
+    // ======================================
+
+    uint32_t finalScore =
+        ((uint32_t)supportScore * continuityScore) / 1000UL;
+
+    if (finalScore > 1000) {
+        finalScore = 1000;
+    }
+
+    irSpatialConfidence = (uint16_t)finalScore;
+
+    return true;
+}
+
+// ==========================================
+// STEP 6 — IR PATTERN AMBIGUITY DETECTION
+// ==========================================
+
+void detectIRPatternAmbiguity() {
+
+    // Reset previous result
+    irPatternAmbiguous = false;
+
+    // Require valid calibration and position
+    if (!irCalibrationValid ||
+        !irLinePositionValid) {
+
+        return;
+    }
+
+    // No active columns
+    if (irActiveColumnCount == 0) {
+        return;
+    }
+
+    // CONDITION 1:
+    // Multiple separated detection regions
+
+    if (irActiveClusterCount >= 2) {
+
+        irPatternAmbiguous = true;
+        return;
+    }
+
+    // CONDITION 2:
+    // Entire five-column array activated.
+    // Possible broad white region or junction.
+
+    if (irActiveColumnCount == 5) {
+
+        irPatternAmbiguous = true;
+        return;
+    }
+}
+
+// ==========================================
+// CONFIDENCE COMPONENT 4
+// CENTRAL-PAIR CONSISTENCY
+// ==========================================
+
+bool calculateIRCentralPairConfidence() {
+
+    // Reset previous results
+
+    irCentralPairConfidence = 0;
+    irCentralPairConfidenceValid = false;
+
+
+    // ======================================
+    // STEP 1: CHECK CALIBRATION AND POSITION
+    // ======================================
+
+    if (!irCalibrationValid ||
+        !irLinePositionValid) {
+
+        return false;
+    }
+
+
+    // ======================================
+    // STEP 2: CHECK INDIVIDUAL CENTRAL SENSORS
+    // ======================================
+
+    bool ir3Active =
+        irNormalized[2] > IR_LINE_ACTIVE_THRESHOLD;
+
+    bool ir4Active =
+        irNormalized[3] > IR_LINE_ACTIVE_THRESHOLD;
+
+
+    // Neither sensor detects the line.
+    // No central-pair information is available.
+
+    if (!ir3Active && !ir4Active) {
+
+        return false;
+    }
+
+    irCentralPairConfidenceValid = true;
+
+
+    // ======================================
+    // STEP 3: CHECK ACTIVATION AGREEMENT
+    // ======================================
+
+    // Only one sensor detecting the line indicates
+    // central-pair disagreement.
+
+    if (ir3Active != ir4Active) {
+
+        irCentralPairConfidence = 0;
+
+        return true;
+    }
+
+
+    // ======================================
+    // STEP 4: CALCULATE ABSOLUTE DIFFERENCE
+    // ======================================
+
+    int16_t signedDifference =
+        (int16_t)irNormalized[2] -
+        (int16_t)irNormalized[3];
+
+    uint16_t difference =
+        (signedDifference >= 0)
+        ? (uint16_t)signedDifference
+        : (uint16_t)(-signedDifference);
+
+
+    // ======================================
+    // STEP 5: CALCULATE CONFIDENCE
+    // ======================================
+
+    if (difference >= IR_CENTER_PAIR_DIFF_LIMIT) {
+
+        irCentralPairConfidence = 0;
+    }
+
+    else {
+
+        uint32_t score =
+            ((uint32_t)(
+                IR_CENTER_PAIR_DIFF_LIMIT - difference
+            ) * 1000UL) /
+            IR_CENTER_PAIR_DIFF_LIMIT;
+
+        irCentralPairConfidence =
+            (uint16_t)score;
+    }
+
+    return true;
+}
+
+// ==========================================
+// CONFIDENCE COMPONENT 1
+// COMBINED SENSOR CALIBRATION QUALITY
+// ==========================================
+
+bool calculateIRCalibrationConfidence() {
+
+    irCalibrationConfidence = 0;
+
+    if (!irCalibrationValid ||
+        !irLinePositionValid) {
+
+        return false;
+    }
+
+    uint32_t weightedQualitySum = 0;
+    uint32_t totalActiveWeight = 0;
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        if (irNormalized[i] > IR_LINE_ACTIVE_THRESHOLD) {
+
+            uint16_t activation =
+                irNormalized[i] - IR_LINE_ACTIVE_THRESHOLD;
+
+            weightedQualitySum +=
+                (uint32_t)activation * irCalibrationQuality[i];
+
+            totalActiveWeight += activation;
+        }
+    }
+
+    if (totalActiveWeight == 0) {
+        return false;
+    }
+
+    // Individual quality: 0–100
+    // Combined quality: 0–1000
+
+    uint32_t score =
+        (weightedQualitySum * 10UL) / totalActiveWeight;
+
+    if (score > 1000) {
+        score = 1000;
+    }
+
+    irCalibrationConfidence = (uint16_t)score;
+
+    return true;
+}
+
+
+// ==========================================
+// FINAL COMBINED IR CONFIDENCE
+// ==========================================
+
+bool calculateIRCombinedConfidence() {
+
+    irCombinedConfidence = 0;
+    irMeasurementValid = false;
+// Do not accept measurements from a faulty sensor array.
+    if (!irSensorDataHealthy) {
+      return false;
+    }
+    // Require valid calibration and position
+    if (!irCalibrationValid ||
+        !irLinePositionValid ||
+        irActiveSensorCount == 0 ||
+        irActiveColumnCount == 0) {
+
+        return false;
+    }
+
+    // Equal weighting of three independent components
+
+    uint32_t confidenceSum =
+        (uint32_t)irCalibrationConfidence +
+        (uint32_t)irSignalConfidence +
+        (uint32_t)irSpatialConfidence;
+
+    irCombinedConfidence =
+        (uint16_t)((confidenceSum + 1UL) / 3UL);
+// Reject ambiguous line-position observations
+// ==========================================
+// FINAL POSITION MEASUREMENT VALIDATION
+// ==========================================
+
+// Reject insufficient spatial support
+if (!irPositionSupportValid) {
+
+    irMeasurementValid = false;
+
+    return false;
+}
+
+
+// Reject ambiguous sensor patterns
+if (irPatternAmbiguous) {
+
+    irMeasurementValid = false;
+
+    return false;
+}
+
+
+// All validity conditions satisfied
+irMeasurementValid = true;
+
+return true;
+}
+
+// ==========================================
+// MAJOR 2 — STEP 2
+// IR LINE-STATE CLASSIFICATION
+// ==========================================
+
+
+// ==========================================
+// MAJOR 2 — STEP 5
+// HYSTERESIS + TEMPORAL CONFIRMATION
+// ==========================================
+
+IRLineState classifyIRLineState() {
+
+    IRLineState candidateState;
+
+
+    // ======================================
+    // 1. IMMEDIATE SAFETY CONDITIONS
+    // ======================================
+
+    // Do not delay critical invalid states.
+
+    // ======================================
+// 1. IMMEDIATE SAFETY CONDITIONS
+// ======================================
+
+if (!irCalibrationValid) {
+
+    candidateState = IR_STATE_CALIBRATION_INVALID;
+}
+
+else if (!irSensorDataHealthy) {
+
+    // Sensor faults must never be interpreted as line loss.
+    candidateState = IR_STATE_SENSOR_FAULT;
+}
+
+else if (irActiveColumnCount == 0) {
+
+    // Count consecutive healthy all-black observations.
+    if (irConsecutiveLineLossCount <
+        IR_LINE_LOSS_CONFIRM_SAMPLES) {
+
+        irConsecutiveLineLossCount++;
+    }
+
+    if (irConsecutiveLineLossCount >=
+        IR_LINE_LOSS_CONFIRM_SAMPLES) {
+
+        candidateState = IR_STATE_LINE_LOST;
+    }
+
+    else {
+
+        candidateState = IR_STATE_LINE_LOSS_PENDING;
+    }
+}
+
+else {
+
+    // Any detected line support breaks the consecutive-loss sequence.
+    irConsecutiveLineLossCount = 0;
+
+    if (irPatternAmbiguous) {
+
+        candidateState = IR_STATE_AMBIGUOUS;
+    }
+
+    else if (!irPositionSupportValid) {
+
+        candidateState = IR_STATE_INSUFFICIENT_SUPPORT;
+    }
+
+    else if (!irLinePositionValid ||
+             !irMeasurementValid) {
+
+        candidateState = IR_STATE_POSITION_INVALID;
+    }
+    else {
+
+        // ==================================
+        // 2. APPLY HYSTERESIS
+        // ==================================
+
+        int16_t position = irLinePositionUm;
+
+        // Currently tracking left side
+        if (irLineState == IR_STATE_LINE_LEFT) {
+
+            if (position > IR_POSITION_ENTER_THRESHOLD_UM) {
+                candidateState = IR_STATE_LINE_RIGHT;
+            }
+
+            else if (position > -IR_POSITION_EXIT_THRESHOLD_UM) {
+                candidateState = IR_STATE_CENTERED;
+            }
+
+            else {
+                candidateState = IR_STATE_LINE_LEFT;
+            }
+        }
+
+        // Currently tracking right side
+        else if (irLineState == IR_STATE_LINE_RIGHT) {
+
+            if (position < -IR_POSITION_ENTER_THRESHOLD_UM) {
+                candidateState = IR_STATE_LINE_LEFT;
+            }
+
+            else if (position < IR_POSITION_EXIT_THRESHOLD_UM) {
+                candidateState = IR_STATE_CENTERED;
+            }
+
+            else {
+                candidateState = IR_STATE_LINE_RIGHT;
+            }
+        }
+
+        // Initial state or currently centered
+        else {
+
+            if (position < -IR_POSITION_ENTER_THRESHOLD_UM) {
+                candidateState = IR_STATE_LINE_LEFT;
+            }
+
+            else if (position > IR_POSITION_ENTER_THRESHOLD_UM) {
+                candidateState = IR_STATE_LINE_RIGHT;
+            }
+
+            else {
+                candidateState = IR_STATE_CENTERED;
+            }
+        }
+    }
+    }
+
+    // ======================================
+    // 3. IMMEDIATE INVALID-STATE TRANSITION
+    // ======================================
+
+    if (candidateState == IR_STATE_CALIBRATION_INVALID ||
+        candidateState == IR_STATE_SENSOR_FAULT ||
+        candidateState == IR_STATE_LINE_LOSS_PENDING ||
+        candidateState == IR_STATE_SENSOR_FAULT ||
+        candidateState == IR_STATE_LINE_LOST ||
+        candidateState == IR_STATE_AMBIGUOUS ||
+        candidateState == IR_STATE_INSUFFICIENT_SUPPORT ||
+        candidateState == IR_STATE_POSITION_INVALID) {
+
+        irLineState = candidateState;
+
+        irCandidateLineState = candidateState;
+        irCandidateStateCount = 0;
+
+        return irLineState;
+    }
+
+
+    // ======================================
+    // 4. TEMPORAL CONFIRMATION
+    // ======================================
+
+    // Candidate already matches current state
+    if (candidateState == irLineState) {
+
+        irCandidateLineState = candidateState;
+        irCandidateStateCount = 0;
+
+        return irLineState;
+    }
+
+    // A new candidate state has appeared
+    if (candidateState != irCandidateLineState) {
+
+        irCandidateLineState = candidateState;
+        irCandidateStateCount = 1;
+    }
+
+    else {
+
+        if (irCandidateStateCount < 255) {
+            irCandidateStateCount++;
+        }
+    }
+
+
+    // ======================================
+    // 5. CONFIRM STATE TRANSITION
+    // ======================================
+
+    if (irCandidateStateCount >= IR_STATE_CONFIRM_SAMPLES) {
+
+        irLineState = candidateState;
+
+        irCandidateStateCount = 0;
+    }
+
+    return irLineState;
+}
+// ==========================================
+// MAJOR 3.4 — STABLE OUTGOING LINE REACQUISITION
+// ==========================================
+
+
+// ==========================================
+// DEAD-END DETECTION
+// STEP 2 — THREE-SAMPLE CONFIRMATION
+// ==========================================
+
+void updateIRDeadEndDetection(bool sampleHealthy) {
+
+    // Do not detect another dead end while
+    // a previous recovery is unfinished.
+    if (irDeadEndRecoveryState != IR_DEAD_END_IDLE) {
+        return;
+    }
+
+    // Invalid sensor observations break the sequence.
+    if (!sampleHealthy) {
+        irDeadEndLineLossCount = 0;
+        return;
+    }
+
+    // Arm detection only after reliable line tracking.
+    if (
+        (irLineState == IR_STATE_CENTERED ||
+         irLineState == IR_STATE_LINE_LEFT ||
+         irLineState == IR_STATE_LINE_RIGHT) &&
+        irMeasurementValid &&
+        irLinePositionValid &&
+        irCurrentSensorMask != 0x00
+    ) {
+        irDeadEndDetectionArmed = true;
+    }
+
+    if (!irDeadEndDetectionArmed) {
+        return;
+    }
+
+    // An unfinished junction must never be classified
+    // as a dead end.
+    if (
+        irActiveJunction.active ||
+        irJunctionState != IR_JUNCTION_STATE_NONE
+    ) {
+        irDeadEndLineLossCount = 0;
+        return;
+    }
+
+    // Three consecutive healthy all-black readings.
+    if (irCurrentSensorMask == 0x00) {
+
+        if (irDeadEndLineLossCount < 3) {
+            irDeadEndLineLossCount++;
+        }
+
+        if (irDeadEndLineLossCount >= 3) {
+
+            irDeadEndRecoveryState =
+                IR_DEAD_END_CONFIRMED;
+
+            irDeadEndDetectionArmed = false;
+            irDeadEndLineLossCount = 0;
+        }
+    }
+
+    else {
+        // Any detected line interrupts the sequence.
+        irDeadEndLineLossCount = 0;
+    }
+}
+// ==========================================
+// DEAD-END RECOVERY
+// STEP 3 — REVERSE SEARCH AND REACQUISITION
+// ==========================================
+
+void updateIRDeadEndReacquisition(bool sampleHealthy) {
+
+    // --------------------------------------
+    // TRANSITION TO REVERSE SEARCH
+    // --------------------------------------
+
+    if (
+        irDeadEndRecoveryState ==
+        IR_DEAD_END_CONFIRMED
+    ) {
+
+        irDeadEndReacquireCount = 0;
+
+        irDeadEndRecoveryState =
+            IR_DEAD_END_REVERSE_SEARCH;
+
+        return;
+    }
+
+    // Process observations only during reverse search
+    if (
+        irDeadEndRecoveryState !=
+        IR_DEAD_END_REVERSE_SEARCH
+    ) {
+        return;
+    }
+
+    // Invalid observations cannot confirm reacquisition
+    if (!sampleHealthy) {
+
+        irDeadEndReacquireCount = 0;
+
+        return;
+    }
+
+    // --------------------------------------
+    // CHECK VALID LINE REACQUISITION
+    // --------------------------------------
+
+    bool validLineReacquired =
+        irCurrentSensorMask != 0x00 &&
+        irLinePositionValid &&
+        irMeasurementValid &&
+        irPositionSupportValid &&
+        !irPatternAmbiguous &&
+        (
+            irLineState == IR_STATE_CENTERED ||
+            irLineState == IR_STATE_LINE_LEFT ||
+            irLineState == IR_STATE_LINE_RIGHT
+        );
+
+    if (validLineReacquired) {
+
+        if (
+            irDeadEndReacquireCount <
+            IR_DEAD_END_REACQUIRE_SAMPLES
+        ) {
+            irDeadEndReacquireCount++;
+        }
+
+        // Confirm stable line reacquisition
+        if (
+            irDeadEndReacquireCount >=
+            IR_DEAD_END_REACQUIRE_SAMPLES
+        ) {
+
+            irDeadEndRecoveryState =
+                IR_DEAD_END_LINE_REACQUIRED;
+        }
+    }
+
+    else {
+
+        // Any invalid or unsupported observation
+        // interrupts the consecutive confirmation.
+        irDeadEndReacquireCount = 0;
+    }
+}
+// ==========================================
+// MAJOR 2.7 — PATH EVENT TRANSITION
+// CANDIDATE DETECTION AND CONFIRMATION
+// ==========================================
+
+// ==========================================
+// MAJOR 2.7 — PATH EVENT TRANSITION
+// CANDIDATE PRESERVATION AND CONFIRMATION
+// ==========================================
+
+void updateIRPathEvent(bool sampleHealthy) {
+
+    // Do not overwrite an already confirmed event
+    if (irPathEventLatched) {
+        return;
+    }
+
+    uint32_t currentTimeUs = micros();
+
+    // ======================================
+    // 1. CANDIDATE TIMEOUT
+    // ======================================
+
+    bool candidateActive =
+        (irPathEvent == IR_PATH_EVENT_LEFT_AVAILABLE_CANDIDATE) ||
+        (irPathEvent == IR_PATH_EVENT_STRAIGHT_RIGHT_CANDIDATE);
+
+    if (candidateActive &&
+    (uint32_t)(currentTimeUs - irPathCandidateStartedUs)
+    >= IR_PATH_CANDIDATE_TIMEOUT_US) {
+
+    // Preserve the identity of the expired candidate
+    irPathExpiredCandidateMask =
+        irPathCandidateStartMask;
+
+    // Prevent immediate re-detection of the same pattern
+    irPathCandidateRearmRequired = true;
+
+    // Record timeout for diagnostics
+    irPathCandidateTimedOut = true;
+
+    // Clear the active candidate
+    irPathEvent = IR_PATH_EVENT_NONE;
+
+    irPathCandidateEntryLineState =
+        IR_STATE_CALIBRATION_INVALID;
+
+    irPathCandidateStartMask = 0;
+
+    irPathCandidateStartedUs = 0;
+}
+
+    // ======================================
+    // 2. SENSOR HEALTH VALIDATION
+    // ======================================
+
+    if (!sampleHealthy) {
+    if (irPathEvent ==
+       IR_PATH_EVENT_STRAIGHT_RIGHT_CANDIDATE) {
+
+    irStraightRightCenteredCount = 0;
+}
+        // Do not confirm an event using invalid data.
+        // Preserve an existing candidate until timeout.
+        irPreviousSensorMaskValid = false;
+
+        return;
+    }
+
+    uint8_t currentMask = irCurrentSensorMask;
+// ======================================
+// CANDIDATE RE-ARMING
+// ======================================
+
+if (irPathCandidateRearmRequired &&
+    currentMask != irPathExpiredCandidateMask) {
+
+    // Sensor pattern has changed.
+    // Allow a new candidate to be detected.
+
+    irPathCandidateRearmRequired = false;
+
+    irPathExpiredCandidateMask = 0;
+}
+    bool previousMaskAvailable =
+        irPreviousSensorMaskValid;
+
+    uint8_t previousMask = irPreviousSensorMask;
+
+    // Establish previous-mask reference if necessary
+    if (!previousMaskAvailable) {
+
+        irPreviousSensorMask = currentMask;
+        irPreviousSensorMaskValid = true;
+    }
+
+    // ======================================
+    // 3. DETECT INITIAL CANDIDATES
+    // ======================================
+
+    if (irPathEvent == IR_PATH_EVENT_NONE &&
+        previousMaskAvailable &&
+        !irPathCandidateRearmRequired) {
+
+        // LEFT TURN CANDIDATE
+        // Previous accepted state: CENTERED
+        // Current pattern: W,W,W,W,W,B
+
+        if (irLineState == IR_STATE_CENTERED &&
+            currentMask == IR_MASK_LEFT_CANDIDATE) {
+
+            irPathEvent =
+                IR_PATH_EVENT_LEFT_AVAILABLE_CANDIDATE;
+
+            irPathCandidateEntryLineState =
+                irLineState;
+
+            irPathCandidateStartMask =
+                currentMask;
+
+            irPathCandidateStartedUs =
+                currentTimeUs;
+        }
+
+        // STRAIGHT + RIGHT CANDIDATE
+        // Current pattern: B,W,W,W,W,W
+
+        else if (
+            currentMask == IR_MASK_STRAIGHT_RIGHT 
+        ) {
+
+            irPathEvent =
+                IR_PATH_EVENT_STRAIGHT_RIGHT_CANDIDATE;
+
+            irPathCandidateEntryLineState =
+                irLineState;
+
+            irPathCandidateStartMask =
+                currentMask;
+
+            irPathCandidateStartedUs =
+                currentTimeUs;
+            irStraightRightCenteredCount = 0;
+        }
+    }
+
+    // ======================================
+    // 4. CONFIRM LEFT TURN
+    // ======================================
+
+    if (irPathEvent ==
+        IR_PATH_EVENT_LEFT_AVAILABLE_CANDIDATE) {
+
+        if (currentMask == IR_MASK_TURN_CONFIRM) {
+
+            irPathEvent =
+                IR_PATH_EVENT_LEFT_AVAILABLE_CONFIRMED;
+
+            irPathEventLatched = true;
+
+            irPathEventCaptureMask = currentMask;
+
+            irPathEventTimestampUs = currentTimeUs;
+        }
+
+        // IMPORTANT:
+        // Other intermediate masks do not cancel
+        // the candidate. Timeout handles cancellation.
+    }
+
+    // ======================================
+    // 5. CONFIRM RIGHT TURN
+    // ======================================
+
+   // ======================================
+// 5. RESOLVE STRAIGHT + RIGHT CANDIDATE
+// ======================================
+
+else if (
+    irPathEvent ==
+    IR_PATH_EVENT_STRAIGHT_RIGHT_CANDIDATE
+) {
+
+    // Outcome A: Right-turn confirmation
+    if (currentMask == IR_MASK_TURN_CONFIRM) {
+
+        irPathEvent =
+            IR_PATH_EVENT_RIGHT_TURN_CONFIRMED;
+
+        irPathEventLatched = true;
+
+        irPathEventCaptureMask = currentMask;
+
+        irPathEventTimestampUs = currentTimeUs;
+
+        irStraightRightCenteredCount = 0;
+    }
+
+    // Outcome B: Straight path reacquired
+    else if (currentMask == IR_MASK_CENTERED) {
+
+        if (irStraightRightCenteredCount <
+            IR_STATE_CONFIRM_SAMPLES) {
+
+            irStraightRightCenteredCount++;
+        }
+
+        if (irStraightRightCenteredCount >=
+            IR_STATE_CONFIRM_SAMPLES) {
+
+            irPathEvent =
+                IR_PATH_EVENT_STRAIGHT_RIGHT_CONFIRMED;
+
+            irPathEventLatched = true;
+
+            irPathEventCaptureMask = currentMask;
+
+            irPathEventTimestampUs = currentTimeUs;
+        }
+    }
+
+    // Reset consecutive centred observations
+    else {
+        irStraightRightCenteredCount = 0;
+    }
+}
+    // ======================================
+    // 6. UPDATE PREVIOUS SENSOR MASK
+    // ======================================
+
+    irPreviousSensorMask = currentMask;
+
+    irPreviousSensorMaskValid = true;
+}
+// ==========================================
+// MAJOR 2.7 — SHARED JUNCTION DETECTION
+// ==========================================
+
+void updateIRJunctionCandidate(bool sampleHealthy) {
+    // ==========================================
+// TRANSITION: CANDIDATE -> OVERRUN
+// ==========================================
+
+if (irJunctionState == IR_JUNCTION_STATE_CANDIDATE) {
+
+    irJunctionState = IR_JUNCTION_STATE_OVERRUN;
+
+    // Record the beginning of overrun observation
+    irJunctionOverrunStartedUs = micros();
+
+    // Update active junction memory
+    irActiveJunction.overrunStartedAtUs =
+        irJunctionOverrunStartedUs;
+
+    irActiveJunction.lifecycle =
+        IR_JUNCTION_LIFECYCLE_OVERRUN_OBSERVATION;
+
+    // Clear both confirmation counters
+    irJunctionLineLossCount = 0;
+    irJunctionStraightReacquireCount = 0;
+
+    return;
+}
+// ==========================================
+// STEP 5 — T / CROSS JUNCTION CONFIRMATION
+// ==========================================
+
+if (irJunctionState == IR_JUNCTION_STATE_OVERRUN) {
+
+    // Invalid observations cannot confirm either junction
+    if (!sampleHealthy) {
+
+        irJunctionLineLossCount = 0;
+        irJunctionStraightReacquireCount = 0;
+
+        return;
+    }
+
+    uint8_t currentMask = irCurrentSensorMask;
+
+    // --------------------------------------
+    // T-JUNCTION: THREE CONSECUTIVE 0x00
+    // --------------------------------------
+
+    if (currentMask == 0x00) {
+
+        irJunctionStraightReacquireCount = 0;
+
+        if (irJunctionLineLossCount <
+            IR_JUNCTION_CONFIRM_SAMPLES) {
+
+            irJunctionLineLossCount++;
+        }
+
+        if (irJunctionLineLossCount >=
+            IR_JUNCTION_CONFIRM_SAMPLES) {
+
+            irJunctionState =
+                IR_JUNCTION_STATE_T_CONFIRMED;
+        }
+
+        return;
+    }
+
+    // --------------------------------------
+    // CROSS-JUNCTION: THREE CONSECUTIVE 0x1E
+    // --------------------------------------
+
+  if (
+    irLinePositionValid &&
+    irMeasurementValid &&
+    irLinePositionUm >=
+        -IR_JUNCTION_CROSS_REACQUIRE_MAX_OFFSET_UM &&
+    irLinePositionUm <=
+        IR_JUNCTION_CROSS_REACQUIRE_MAX_OFFSET_UM
+) {
+        irJunctionLineLossCount = 0;
+
+        if (irJunctionStraightReacquireCount <
+            IR_JUNCTION_CONFIRM_SAMPLES) {
+
+            irJunctionStraightReacquireCount++;
+        }
+
+        if (irJunctionStraightReacquireCount >=
+            IR_JUNCTION_CONFIRM_SAMPLES) {
+
+            irJunctionState =
+                IR_JUNCTION_STATE_CROSS_CONFIRMED;
+        }
+
+        return;
+    }
+
+    // Any other healthy pattern interrupts both sequences
+    irJunctionLineLossCount = 0;
+    irJunctionStraightReacquireCount = 0;
+
+    return;
+}
+
+    // Do not overwrite an existing junction state
+    if (irJunctionState != IR_JUNCTION_STATE_NONE) {
+        return;
+    }
+// ==========================================
+// PROTECT ACTIVE JUNCTION MEMORY
+// ==========================================
+
+// Do not create a new junction record while
+// an earlier navigation event is unfinished.
+
+if (irActiveJunction.active) {
+    return;
+}
+    // Reject unhealthy observations
+    if (!sampleHealthy) {
+
+        irJunctionCandidateCount = 0;
+        irJunctionCaptureMask = 0;
+        irJunctionEntryMask = 0;
+        irJunctionCandidateStartedUs = 0;
+
+        return;
+    }
+
+    uint8_t currentMask = irCurrentSensorMask;
+
+    // ======================================
+    // DETECT SHARED FULL-JUNCTION PATTERN
+    // ======================================
+
+    if (currentMask == IR_MASK_FULL_JUNCTION) {
+
+        // Capture context on the first observation
+        if (irJunctionCandidateCount == 0) {
+
+            irJunctionCaptureMask = currentMask;
+
+            irJunctionEntryMask =
+                irPreviousSensorMaskValid
+                    ? irPreviousSensorMask
+                    : 0;
+
+            irJunctionCandidateStartedUs = micros();
+        }
+
+        // Count consecutive healthy observations
+        if (irJunctionCandidateCount <
+            IR_JUNCTION_CONFIRM_SAMPLES) {
+
+            irJunctionCandidateCount++;
+        }
+
+        // Confirm the shared junction candidate
+        
+            if (irJunctionCandidateCount >=
+    IR_JUNCTION_CONFIRM_SAMPLES) {
+
+    // ======================================
+    // CREATE NEW JUNCTION MEMORY RECORD
+    // ======================================
+
+    // Assign a unique junction ID
+    irActiveJunction.junctionId =
+        irNextJunctionId;
+        irActiveJunction.source =
+    IR_JUNCTION_RECORD_SOURCE_FULL_JUNCTION;
+
+irActiveJunction.pathEvent =
+    IR_PATH_EVENT_NONE;
+    irNextJunctionId++;
+
+    // Prevent ID zero after integer overflow
+    if (irNextJunctionId == 0) {
+        irNextJunctionId = 1;
+    }
+
+    // Store incoming and detection context
+    irActiveJunction.entryMask =
+        irJunctionEntryMask;
+
+    irActiveJunction.captureMask =
+        irJunctionCaptureMask;
+
+    // Classification is not yet complete
+    irActiveJunction.junctionType =
+        IR_JUNCTION_UNKNOWN;
+
+    irActiveJunction.availableExits =
+        IR_JUNCTION_EXIT_NONE;
+
+    irActiveJunction.selectedDirection =
+        IR_JUNCTION_EXIT_NONE;
+
+    // Record timestamps
+    irActiveJunction.detectedAtUs =
+        irJunctionCandidateStartedUs;
+
+    irActiveJunction.overrunStartedAtUs = 0;
+    irActiveJunction.classifiedAtUs = 0;
+    irActiveJunction.decisionAtUs = 0;
+    irActiveJunction.executionCompletedAtUs = 0;
+
+    // Initial lifecycle state
+    irActiveJunction.lifecycle =
+        IR_JUNCTION_LIFECYCLE_DETECTED;
+
+    irActiveJunction.active = true;
+
+    // Initialise execution and recovery flags
+    irActiveJunction.recoveryRequired = false;
+    irActiveJunction.turnCommandSent = false;
+    irActiveJunction.turnExecutionComplete = false;
+    irActiveJunction.completionAcknowledged = false;
+
+    // ======================================
+    // RESET GLOBAL JUNCTION DECISION DATA
+    // ======================================
+
+    irJunctionAvailableExits =
+        IR_JUNCTION_EXIT_NONE;
+
+    irJunctionType =
+        IR_JUNCTION_UNKNOWN;
+
+    irJunctionSelectedDirection =
+        IR_JUNCTION_EXIT_NONE;
+
+    irJunctionState =
+        IR_JUNCTION_STATE_CANDIDATE;
+}
+    }
+
+    else {
+
+        // Pattern disappeared before confirmation
+        irJunctionCandidateCount = 0;
+        irJunctionCaptureMask = 0;
+        irJunctionEntryMask = 0;
+        irJunctionCandidateStartedUs = 0;
+    }
+}
+void updateIRJunctionAvailableExits() {
+// Junction state machine owns exit detection
+// once a full-junction candidate is established.
+
+if (irJunctionState != IR_JUNCTION_STATE_NONE) {
+    return;
+}
+    switch (irPathEvent) {
+
+        case IR_PATH_EVENT_LEFT_AVAILABLE_CONFIRMED:
+            irJunctionAvailableExits |= IR_JUNCTION_EXIT_LEFT;
+            break;
+
+        case IR_PATH_EVENT_RIGHT_TURN_CONFIRMED:
+            irJunctionAvailableExits |= IR_JUNCTION_EXIT_RIGHT;
+            break;
+
+        case IR_PATH_EVENT_STRAIGHT_RIGHT_CONFIRMED:
+            irJunctionAvailableExits |=
+                (IR_JUNCTION_EXIT_STRAIGHT |
+                 IR_JUNCTION_EXIT_RIGHT);
+            break;
+
+        default:
+            break;
+    }
+}
+void updateIRJunctionType() {
+
+    uint8_t exits = irJunctionAvailableExits;
+
+    switch (exits) {
+
+        case IR_JUNCTION_EXIT_NONE:
+            irJunctionType = IR_JUNCTION_NONE;
+            break;
+
+        case IR_JUNCTION_EXIT_LEFT:
+        case IR_JUNCTION_EXIT_STRAIGHT:
+        case IR_JUNCTION_EXIT_RIGHT:
+            irJunctionType = IR_JUNCTION_CORNER;
+            break;
+
+        case (IR_JUNCTION_EXIT_LEFT |
+              IR_JUNCTION_EXIT_RIGHT):
+            irJunctionType = IR_JUNCTION_T;
+            break;
+
+        case (IR_JUNCTION_EXIT_LEFT |
+              IR_JUNCTION_EXIT_STRAIGHT |
+              IR_JUNCTION_EXIT_RIGHT):
+            irJunctionType = IR_JUNCTION_CROSS;
+            break;
+        default:
+            irJunctionType = IR_JUNCTION_UNKNOWN;
+            break;
+    }
+}
+// ==========================================
+// MAJOR 2 — TEMPORAL MEMORY
+// STEP 2: STORE IR HISTORY
+// ==========================================
+
+
+
+// ==========================================
+// MAJOR 2 — DUAL-LAYER TEMPORAL MEMORY
+// STEP 5B: HISTORY STORAGE
+// ==========================================
+
+void storeIRHistory() {
+
+    uint32_t currentTimeMs = millis();
+
+    // Store snapshots every 20 ms
+    if ((uint32_t)(currentTimeMs - irHistoryLastStoreMs)
+        < IR_HISTORY_INTERVAL_MS) {
+
+        return;
+    }
+
+    irHistoryLastStoreMs = currentTimeMs;
+
+
+    // ======================================
+    // LAYER 1: ROLLING HISTORY
+    // ======================================
+
+    IRHistoryEntry &entry =
+        irHistory[irHistoryWriteIndex];
+
+    // Always record the current state,
+    // including LINE_LOST and AMBIGUOUS.
+
+    entry.lineState = (uint8_t)irLineState;
+    entry.activeSensorMask = irCurrentSensorMask;
+
+    // Determine whether this is a valid
+    // line-position observation.
+
+    bool validTrackingState =
+        irMeasurementValid &&
+        (
+            irLineState == IR_STATE_CENTERED ||
+            irLineState == IR_STATE_LINE_LEFT ||
+            irLineState == IR_STATE_LINE_RIGHT
+        );
+
+
+    if (validTrackingState) {
+
+        entry.positionUm = irLinePositionUm;
+
+        uint16_t confidence = irCombinedConfidence;
+
+        if (confidence > 1000) {
+            confidence = 1000;
+        }
+
+        entry.confidence =
+            (uint8_t)(
+                ((uint32_t)confidence * 255UL + 500UL)
+                / 1000UL
+            );
+    }
+
+    else {
+
+        // Invalid observations remain in history
+        // but are not stored as valid positions.
+
+        entry.positionUm = 0;
+        entry.confidence = 0;
+    }
+
+
+    // ======================================
+    // LAYER 2: LAST VALID OBSERVATION
+    // ======================================
+
+    // Update this record ONLY when a new
+    // trustworthy line measurement is available.
+
+    if (validTrackingState) {
+
+        irLastValidPositionUm =
+            irLinePositionUm;
+
+        irLastValidLineState =
+            (uint8_t)irLineState;
+
+        irLastValidOriginalConfidence =
+            irCombinedConfidence;
+
+        irLastValidTimestampMs =
+            currentTimeMs;
+
+        irLastValidObservationStored = true;
+    }
+
+
+    // ======================================
+    // ADVANCE CIRCULAR BUFFER
+    // ======================================
+
+    irHistoryWriteIndex++;
+
+    if (irHistoryWriteIndex >= IR_HISTORY_LENGTH) {
+
+        irHistoryWriteIndex = 0;
+    }
+
+    if (irHistoryCount < IR_HISTORY_LENGTH) {
+
+        irHistoryCount++;
+    }
+}// ==========================================
+// HISTORICAL POSITION TREND ESTIMATION
+// LEAST-SQUARES LINEAR REGRESSION
+// ==========================================
+
+void updateIRPositionTrend() {
+
+    // Reset current estimation outputs
+    irPositionTrendUmPerSecond = 0.0f;
+    irPositionTrendValid = false;
+    irPositionTrendSampleCount = 0;
+
+    // Determine how many history slots are available
+    uint8_t windowCount = irHistoryCount;
+
+    if (windowCount > IR_TREND_WINDOW_SAMPLES) {
+        windowCount = IR_TREND_WINDOW_SAMPLES;
+    }
+
+    if (windowCount < IR_TREND_MIN_VALID_SAMPLES) {
+        return;
+    }
+
+    // Find the most recently written history entry
+    uint8_t latestIndex =
+        (irHistoryWriteIndex + IR_HISTORY_LENGTH - 1)
+        % IR_HISTORY_LENGTH;
+
+    // Find the oldest entry in the selected window
+    uint8_t startIndex =
+        (latestIndex + IR_HISTORY_LENGTH -
+        (windowCount - 1))
+        % IR_HISTORY_LENGTH;
+
+    // Regression accumulators
+    float sumTimeMs = 0.0f;
+    float sumPositionUm = 0.0f;
+    float sumTimeSquared = 0.0f;
+    float sumTimePosition = 0.0f;
+
+    uint8_t validCount = 0;
+
+    // ======================================
+    // COLLECT VALID HISTORICAL OBSERVATIONS
+    // ======================================
+
+    for (uint8_t i = 0; i < windowCount; i++) {
+
+        uint8_t index =
+            (startIndex + i) % IR_HISTORY_LENGTH;
+
+        IRHistoryEntry &entry = irHistory[index];
+
+        // Accept only valid line-tracking observations
+        bool validObservation =
+            (
+                entry.lineState == IR_STATE_CENTERED ||
+                entry.lineState == IR_STATE_LINE_LEFT ||
+                entry.lineState == IR_STATE_LINE_RIGHT
+            ) &&
+            (entry.confidence > 0);
+
+        if (!validObservation) {
+            continue;
+        }
+
+        // Preserve the original time position of each slot.
+        // Invalid observations are skipped, not removed
+        // from the time sequence.
+
+        float timeMs =
+            ((float)i - (float)(windowCount - 1))
+            * (float)IR_HISTORY_INTERVAL_MS;
+
+        float positionUm = (float)entry.positionUm;
+
+        sumTimeMs += timeMs;
+        sumPositionUm += positionUm;
+
+        sumTimeSquared += timeMs * timeMs;
+
+        sumTimePosition += timeMs * positionUm;
+
+        validCount++;
+    }
+
+    irPositionTrendSampleCount = validCount;
+
+    // Require sufficient valid observations
+    if (validCount < IR_TREND_MIN_VALID_SAMPLES) {
+        return;
+    }
+
+    // ======================================
+    // LEAST-SQUARES SLOPE CALCULATION
+    // ======================================
+
+    float n = (float)validCount;
+
+    float numerator =
+        n * sumTimePosition -
+        sumTimeMs * sumPositionUm;
+
+    float denominator =
+        n * sumTimeSquared -
+        sumTimeMs * sumTimeMs;
+
+    // Prevent division by zero or invalid regression
+    if (denominator <= 0.0f) {
+        return;
+    }
+
+    // Slope is initially in micrometres per millisecond
+    float slopeUmPerMs = numerator / denominator;
+
+    // Convert to micrometres per second
+    irPositionTrendUmPerSecond =
+        slopeUmPerMs * 1000.0f;
+
+    irPositionTrendValid = true;
+}
+// ==========================================
+// MAJOR 2.7 — FINALIZE JUNCTION CLASSIFICATION
+// ==========================================
+
+void finalizeIRJunctionClassification() {
+
+    // ======================================
+    // T-JUNCTION CONFIRMED
+    // ======================================
+
+    if (irJunctionState ==
+        IR_JUNCTION_STATE_T_CONFIRMED) {
+
+        irJunctionType = IR_JUNCTION_T;
+
+        // Left + Right; no Straight
+        irJunctionAvailableExits =
+            IR_JUNCTION_EXIT_LEFT |
+            IR_JUNCTION_EXIT_RIGHT;
+
+        irJunctionConfirmedAtUs = micros();
+// Store confirmed classification in active memory
+irActiveJunction.junctionType =
+    irJunctionType;
+
+irActiveJunction.availableExits =
+    irJunctionAvailableExits;
+
+irActiveJunction.classifiedAtUs =
+    irJunctionConfirmedAtUs;
+
+irActiveJunction.lifecycle =
+    IR_JUNCTION_LIFECYCLE_CLASSIFIED;
+        irJunctionState =
+            IR_JUNCTION_STATE_DECISION_LATCHED;
+    }
+
+    // ======================================
+    // CROSS-JUNCTION CONFIRMED
+    // ======================================
+
+    else if (irJunctionState ==
+             IR_JUNCTION_STATE_CROSS_CONFIRMED) {
+
+        irJunctionType = IR_JUNCTION_CROSS;
+
+        // Left + Straight + Right
+        irJunctionAvailableExits =
+            IR_JUNCTION_EXIT_LEFT |
+            IR_JUNCTION_EXIT_STRAIGHT |
+            IR_JUNCTION_EXIT_RIGHT;
+
+        irJunctionConfirmedAtUs = micros();
+// Store confirmed classification in active memory
+irActiveJunction.junctionType =
+    irJunctionType;
+
+irActiveJunction.availableExits =
+    irJunctionAvailableExits;
+
+irActiveJunction.classifiedAtUs =
+    irJunctionConfirmedAtUs;
+
+irActiveJunction.lifecycle =
+    IR_JUNCTION_LIFECYCLE_CLASSIFIED;
+        irJunctionState =
+            IR_JUNCTION_STATE_DECISION_LATCHED;
+    }
+}
+IRJunctionExit selectIRJunctionDirection(uint8_t availableExits) {
+
+    if (availableExits & IR_JUNCTION_EXIT_LEFT) {
+        return IR_JUNCTION_EXIT_LEFT;
+    }
+
+    if (availableExits & IR_JUNCTION_EXIT_STRAIGHT) {
+        return IR_JUNCTION_EXIT_STRAIGHT;
+    }
+
+    if (availableExits & IR_JUNCTION_EXIT_RIGHT) {
+        return IR_JUNCTION_EXIT_RIGHT;
+    }
+
+    return IR_JUNCTION_EXIT_NONE;
+}
+// ==========================================
+// MAJOR 2.7 — STORE CONFIRMED PATH EVENTS
+// ==========================================
+
+void captureConfirmedPathEventInJunctionMemory() {
+
+    // Do not overwrite an existing junction record
+    if (irActiveJunction.active ||
+        irJunctionState != IR_JUNCTION_STATE_NONE) {
+        return;
+    }
+
+    // Only store confirmed, latched path events
+    if (!irPathEventLatched) {
+        return;
+    }
+
+    uint8_t confirmedExits =
+        IR_JUNCTION_EXIT_NONE;
+
+    // ======================================
+    // MAP CONFIRMED PATH EVENT TO EXIT MASK
+    // ======================================
+
+    switch (irPathEvent) {
+
+        case IR_PATH_EVENT_LEFT_AVAILABLE_CONFIRMED:
+
+            confirmedExits =
+                IR_JUNCTION_EXIT_LEFT;
+            break;
+
+        case IR_PATH_EVENT_RIGHT_TURN_CONFIRMED:
+
+            confirmedExits =
+                IR_JUNCTION_EXIT_RIGHT;
+            break;
+
+        case IR_PATH_EVENT_STRAIGHT_RIGHT_CONFIRMED:
+
+            confirmedExits =
+                IR_JUNCTION_EXIT_STRAIGHT |
+                IR_JUNCTION_EXIT_RIGHT;
+            break;
+
+        default:
+            return;
+    }
+
+    // ======================================
+    // CREATE MEMORY RECORD
+    // ======================================
+
+    irActiveJunction.junctionId =
+        irNextJunctionId++;
+
+    if (irNextJunctionId == 0) {
+        irNextJunctionId = 1;
+    }
+
+    irActiveJunction.source =
+        IR_JUNCTION_RECORD_SOURCE_PATH_EVENT;
+
+    irActiveJunction.pathEvent =
+        irPathEvent;
+
+    // Store the pattern that initiated the event
+    irActiveJunction.entryMask =
+        irPathCandidateStartMask;
+
+    // Store the confirmation pattern
+    irActiveJunction.captureMask =
+        irPathEventCaptureMask;
+
+    // A path event alone does not establish
+    // the complete T/Cross topology.
+    irActiveJunction.junctionType =
+        IR_JUNCTION_UNKNOWN;
+
+    irActiveJunction.availableExits =
+        confirmedExits;
+
+    // Calculate and preserve the LSRB decision
+    irActiveJunction.selectedDirection =
+        selectIRJunctionDirection(confirmedExits);
+
+    // Preserve event timestamps
+    irActiveJunction.detectedAtUs =
+        irPathCandidateStartedUs;
+
+    irActiveJunction.overrunStartedAtUs = 0;
+
+    irActiveJunction.classifiedAtUs =
+        irPathEventTimestampUs;
+
+    irActiveJunction.decisionAtUs = micros();
+
+    irActiveJunction.executionCompletedAtUs = 0;
+
+    // Decision is ready for the UNO
+    irActiveJunction.lifecycle =
+        IR_JUNCTION_LIFECYCLE_DECISION_READY;
+
+    irActiveJunction.active = true;
+
+    irActiveJunction.recoveryRequired = false;
+    irActiveJunction.turnCommandSent = false;
+    irActiveJunction.turnExecutionComplete = false;
+    irActiveJunction.completionAcknowledged = false;
+
+    // Synchronise global decision outputs
+    irJunctionAvailableExits = confirmedExits;
+
+    irJunctionSelectedDirection =
+        irActiveJunction.selectedDirection;
+
+    irJunctionType = IR_JUNCTION_UNKNOWN;
+}
+// ==========================================
+// JUNCTION OVERRUN RECOVERY
+// STEP 1 — DETECT AND LATCH RECOVERY REQUEST
+// ==========================================
+
+void updateIRJunctionRecoveryRequest(bool sampleHealthy) {
+
+    // Ignore unhealthy observations
+    if (!sampleHealthy) {
+        return;
+    }
+
+    // A valid active junction record is required
+    if (!irActiveJunction.active) {
+        return;
+    }
+
+    // Recovery is only allowed after the decision is ready
+    if (
+        irActiveJunction.lifecycle !=
+        IR_JUNCTION_LIFECYCLE_DECISION_READY
+    ) {
+        return;
+    }
+
+    // Do not issue the same recovery request repeatedly
+    if (irActiveJunction.recoveryRequired) {
+        return;
+    }
+
+    // Confirm actual line loss
+    if (
+        irCurrentSensorMask == 0x00 &&
+        irLineState == IR_STATE_LINE_LOST
+    ) {
+
+        irActiveJunction.recoveryRequired = true;
+
+        irActiveJunction.lifecycle =
+            IR_JUNCTION_LIFECYCLE_RECOVERY_REQUIRED;
+    }
+}
+
+// ==========================================
+// MAJOR 2 — TEMPORAL MEMORY
+// STEP 3: RETRIEVE LAST VALID OBSERVATION
+// ==========================================
+
+
+// ==========================================
+// MAJOR 2 — DUAL-LAYER TEMPORAL MEMORY
+// STEP 5C: LAST VALID OBSERVATION RETRIEVAL
+// NO FIXED ONE-SECOND EXPIRY
+// ==========================================
+
+bool retrieveLastValidIRObservation() {
+
+    // Reset retrieval outputs
+
+    irHistoryValidAvailable = false;
+
+    irHistoryObservationFresh = false;
+
+    irHistoryLastValidPositionUm = 0;
+
+    irHistoryLastValidState =
+        IR_STATE_CALIBRATION_INVALID;
+
+    irHistoryLastValidConfidence = 0;
+
+    irHistoryOriginalConfidence = 0;
+
+    irHistoryLastValidAgeMs = 0;
+
+
+    // ======================================
+    // CHECK WHETHER VALID HISTORY EXISTS
+    // ======================================
+
+    if (!irLastValidObservationStored) {
+
+        return false;
+    }
+
+
+    // ======================================
+    // RETRIEVE ORIGINAL OBSERVATION
+    // ======================================
+
+    irHistoryLastValidPositionUm =
+        irLastValidPositionUm;
+
+    irHistoryLastValidState =
+        (IRLineState)irLastValidLineState;
+
+    irHistoryOriginalConfidence =
+        irLastValidOriginalConfidence;
+
+
+    // ======================================
+    // CALCULATE ACTUAL OBSERVATION AGE
+    // ======================================
+
+    uint32_t currentTimeMs = millis();
+
+    irHistoryLastValidAgeMs =
+        (uint32_t)(
+            currentTimeMs -
+            irLastValidTimestampMs
+        );
+
+
+    // ======================================
+    // CONFIDENCE DECAY
+    // ======================================
+
+    // Confidence decreases gradually.
+    // The historical observation is NOT deleted.
+
+    uint32_t decayDenominator;
+
+    if (irHistoryLastValidAgeMs >
+        (UINT32_MAX - 1000UL)) {
+
+        decayDenominator = UINT32_MAX;
+    }
+
+    else {
+
+        decayDenominator =
+            1000UL + irHistoryLastValidAgeMs;
+    }
+
+    uint32_t decayedConfidence =
+        ((uint32_t)irHistoryOriginalConfidence *
+         1000UL) / decayDenominator;
+
+
+    // Preserve a minimum nonzero score while
+    // the original observation remains stored.
+
+    if (irHistoryOriginalConfidence > 0 &&
+        decayedConfidence == 0) {
+
+        decayedConfidence = 1;
+    }
+
+    if (decayedConfidence > 1000) {
+
+        decayedConfidence = 1000;
+    }
+
+    irHistoryLastValidConfidence =
+        (uint16_t)decayedConfidence;
+
+
+    // ======================================
+    // CLASSIFY OBSERVATION FRESHNESS
+    // ======================================
+
+    irHistoryObservationFresh =
+        (irHistoryLastValidAgeMs <= 200UL);
+
+
+    // A record remains available regardless
+    // of its age.
+
+    irHistoryValidAvailable = true;
+
+    return true;
+}
+
+
+// ==========================================
+// MAJOR 2 — STEP 2.2A
+// CALIBRATION VALIDATION FUNCTIONS
+// ==========================================
+
+// ========================================
+// PREPARE IR DATA FOR SPI TRANSMISSION
+// ========================================
+
+
+// ==========================================
+// CRC-8/ATM — POLYNOMIAL 0x07
+// ==========================================
+
+uint8_t calculateSPIcrc8(
+    const volatile uint8_t *data,
+    uint8_t length
+) {
+
+    uint8_t crc = 0;
+
+    for (uint8_t i = 0; i < length; i++) {
+
+        crc ^= data[i];
+
+        for (uint8_t bit = 0; bit < 8; bit++) {
+
+            if (crc & 0x80) {
+                crc = (uint8_t)((crc << 1) ^ 0x07);
+            }
+            else {
+                crc = (uint8_t)(crc << 1);
+            }
+        }
+    }
+
+    return crc;
+}
+
+// ==========================================
+// VALIDATE UNO COMMAND FRAME
+// ==========================================
+
+
+bool validateSPICommandFrame() {
+
+    if (
+        !spiCommandFrameReady ||
+        !spiRxTransactionComplete
+    ) {
+        return false;
+    }
+
+    if (
+        spiRxOverflow ||
+        spiRxFrameLength != SPI_COMMAND_FRAME_SIZE
+    ) {
+        return false;
+    }
+
+    const volatile uint8_t *frame =
+        spiRxCommandBuffer;
+
+    // 1. Header validation
+    if (frame[SPI_CMD_BYTE_HEADER] !=
+        SPI_COMMAND_PACKET_HEADER) {
+        return false;
+    }
+
+    // 2. Protocol version
+    if (frame[SPI_CMD_BYTE_VERSION] !=
+        SPI_PROTOCOL_VERSION) {
+        return false;
+    }
+
+    // 3. CRC validation
+    uint8_t calculatedCRC = calculateSPIcrc8(
+        frame,
+        SPI_CMD_BYTE_CRC
+    );
+
+    if (calculatedCRC != frame[SPI_CMD_BYTE_CRC]) {
+        return false;
+    }
+
+    // 4. Command type validation
+    if (
+        frame[SPI_CMD_BYTE_TYPE] >
+        SPI_CMD_MOTION_STATUS_UPDATE
+    ) {
+        return false;
+    }
+
+    // 5. Execution status validation
+    if (
+        frame[SPI_CMD_BYTE_EXECUTION_STATUS] >
+        SPI_EXECUTION_FAILED
+    ) {
+        return false;
+    }
+
+    // 6. Motion status validation
+    if (
+        frame[SPI_CMD_BYTE_MOTION_STATUS] >
+        SPI_MOTION_RECOVERING
+    ) {
+        return false;
+    }
+
+    // 7. Reserved flag-bit validation
+    if (frame[SPI_CMD_BYTE_FLAGS] & 0xF8U) {
+        return false;
+    }
+
+    // 8. Reserved-byte validation
+    
+
+    return true;
+}
+
+// ==========================================
+// PROCESS VALIDATED COMMAND FRAME
+// ==========================================
+
+void processReceivedSPICommandFrame() {
+
+    if (!spiRxTransactionComplete) {
+        return;
+    }
+
+    if (validateSPICommandFrame()) {
+
+        uint8_t incomingSequence =
+            spiRxCommandBuffer[SPI_CMD_BYTE_SEQUENCE];
+
+        uint8_t incomingType =
+            spiRxCommandBuffer[SPI_CMD_BYTE_TYPE];
+
+        uint16_t incomingJunctionId =
+            (uint16_t)spiRxCommandBuffer[
+                SPI_CMD_BYTE_JUNCTION_ID_LOW
+            ] |
+            ((uint16_t)spiRxCommandBuffer[
+                SPI_CMD_BYTE_JUNCTION_ID_HIGH
+            ] << 8);
+
+        bool sequenceIsNew = !spiHasAcceptedCommandSequence;
+
+        if (spiHasAcceptedCommandSequence) {
+
+            uint8_t difference =
+                incomingSequence -
+                spiLastAcceptedCommandSequence;
+
+            sequenceIsNew =
+                (difference > 0 && difference < 128);
+        }
+
+        // Process only new commands.
+        // Duplicate and stale commands are ignored.
+
+        if (sequenceIsNew) {
+
+            bool commandHandled = false;
+
+            // ----------------------------------
+            // COMMAND 0: IDLE
+            // ----------------------------------
+
+            if (incomingType == SPI_CMD_NONE) {
+
+                if (
+                    incomingJunctionId == 0 &&
+                    spiRxCommandBuffer[
+                        SPI_CMD_BYTE_EXECUTION_STATUS
+                    ] == SPI_EXECUTION_NONE &&
+                    spiRxCommandBuffer[
+                        SPI_CMD_BYTE_MOTION_STATUS
+                    ] == SPI_MOTION_UNKNOWN &&
+                    spiRxCommandBuffer[
+                        SPI_CMD_BYTE_FLAGS
+                    ] == 0
+                ) {
+                    commandHandled = true;
+                }
+            }
+
+            // ----------------------------------
+            // COMMAND 1: EVENT RECEIVED
+            // ----------------------------------
+
+            else if (
+                incomingType == SPI_CMD_EVENT_RECEIVED
+            ) {
+
+                if (
+                    incomingJunctionId != 0 &&
+                    spiRxCommandBuffer[
+                        SPI_CMD_BYTE_EXECUTION_STATUS
+                    ] == SPI_EXECUTION_NONE &&
+                    spiRxCommandBuffer[
+                        SPI_CMD_BYTE_MOTION_STATUS
+                    ] == SPI_MOTION_UNKNOWN &&
+                    spiRxCommandBuffer[
+                        SPI_CMD_BYTE_FLAGS
+                    ] == 0 &&
+                    irActiveJunction.active &&
+                    incomingJunctionId ==
+                        irActiveJunction.junctionId
+                ) {
+
+                    // UNO has received this junction.
+                    // Release only the event latch.
+                    // Preserve the junction memory record.
+
+                    irPathEventLatched = false;
+
+                    commandHandled = true;
+                }
+            }
+// ----------------------------------
+// COMMAND 2: EXECUTION ACCEPTED
+// ----------------------------------
+
+else if (
+    incomingType == SPI_CMD_EXECUTION_ACCEPTED
+) {
+
+    uint8_t executionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_EXECUTION_STATUS
+        ];
+
+    uint8_t motionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_MOTION_STATUS
+        ];
+
+    uint8_t commandFlags =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_FLAGS
+        ];
+
+    if (
+        incomingJunctionId != 0 &&
+        commandFlags == 0 &&
+        executionStatus == SPI_EXECUTION_ACCEPTED &&
+        motionStatus == SPI_MOTION_STOPPED &&
+        irActiveJunction.active &&
+        incomingJunctionId ==
+            irActiveJunction.junctionId &&
+        irActiveJunction.lifecycle ==
+            IR_JUNCTION_LIFECYCLE_DECISION_READY &&
+        irActiveJunction.selectedDirection !=
+            IR_JUNCTION_EXIT_NONE &&
+        !irActiveJunction.turnCommandSent
+    ) {
+
+        // UNO has accepted the stored LSRB decision.
+        irActiveJunction.turnCommandSent = true;
+
+        commandHandled = true;
+    }
+}
+// ----------------------------------
+// COMMAND 3: EXECUTION STARTED
+// ----------------------------------
+
+else if (
+    incomingType == SPI_CMD_EXECUTION_STARTED
+) {
+
+    uint8_t executionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_EXECUTION_STATUS
+        ];
+
+    uint8_t motionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_MOTION_STATUS
+        ];
+
+    uint8_t commandFlags =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_FLAGS
+        ];
+
+    bool expectedMotion = false;
+
+    if (
+        irActiveJunction.selectedDirection ==
+        IR_JUNCTION_EXIT_LEFT ||
+        irActiveJunction.selectedDirection ==
+        IR_JUNCTION_EXIT_RIGHT
+    ) {
+        expectedMotion =
+            (motionStatus == SPI_MOTION_TURNING);
+    }
+
+    else if (
+        irActiveJunction.selectedDirection ==
+        IR_JUNCTION_EXIT_STRAIGHT
+    ) {
+        expectedMotion =
+            (motionStatus == SPI_MOTION_FORWARD);
+    }
+
+    if (
+        incomingJunctionId != 0 &&
+        commandFlags == 0 &&
+        executionStatus == SPI_EXECUTION_RUNNING &&
+        expectedMotion &&
+        irActiveJunction.active &&
+        incomingJunctionId ==
+            irActiveJunction.junctionId &&
+        irActiveJunction.turnCommandSent &&
+        irActiveJunction.lifecycle ==
+            IR_JUNCTION_LIFECYCLE_DECISION_READY &&
+        !irActiveJunction.turnExecutionComplete
+    ) {
+        // UNO confirms actual execution has started.
+        irActiveJunction.lifecycle =
+            IR_JUNCTION_LIFECYCLE_EXECUTING;
+
+
+        commandHandled = true;
+    }
+}
+// ----------------------------------
+// COMMAND 4: EXECUTION COMPLETED
+// ----------------------------------
+
+else if (
+    incomingType == SPI_CMD_EXECUTION_COMPLETED
+) {
+
+    uint8_t executionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_EXECUTION_STATUS
+        ];
+
+    uint8_t motionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_MOTION_STATUS
+        ];
+
+    uint8_t commandFlags =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_FLAGS
+        ];
+
+    bool validCompletion =
+        incomingJunctionId != 0 &&
+        commandFlags == 0 &&
+        executionStatus == SPI_EXECUTION_COMPLETED &&
+        (
+    motionStatus == SPI_MOTION_STOPPED ||
+    motionStatus == SPI_MOTION_FORWARD
+) &&
+        irActiveJunction.active &&
+        incomingJunctionId ==
+            irActiveJunction.junctionId &&
+        irActiveJunction.lifecycle ==
+            IR_JUNCTION_LIFECYCLE_EXECUTING &&
+        irActiveJunction.turnCommandSent &&
+        !irActiveJunction.turnExecutionComplete;
+
+    if (validCompletion) {
+
+        // Confirm physical execution completion.
+        irActiveJunction.turnExecutionComplete = true;
+
+        irActiveJunction.executionCompletedAtUs =
+            micros();
+
+        irActiveJunction.lifecycle =
+            IR_JUNCTION_LIFECYCLE_COMPLETED;
+
+        commandHandled = true;
+    }
+}
+// ----------------------------------
+// COMMAND 5: COMPLETION ACKNOWLEDGED
+// ----------------------------------
+
+else if (
+    incomingType == SPI_CMD_COMPLETION_ACKNOWLEDGED
+) {
+
+    uint8_t executionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_EXECUTION_STATUS
+        ];
+
+    uint8_t motionStatus =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_MOTION_STATUS
+        ];
+
+    uint8_t commandFlags =
+        spiRxCommandBuffer[
+            SPI_CMD_BYTE_FLAGS
+        ];
+
+    bool validAcknowledgement =
+        incomingJunctionId != 0 &&
+        commandFlags == 0 &&
+        executionStatus == SPI_EXECUTION_COMPLETED &&
+        (
+    motionStatus == SPI_MOTION_STOPPED ||
+    motionStatus == SPI_MOTION_FORWARD
+) &&
+        irActiveJunction.active &&
+        incomingJunctionId ==
+            irActiveJunction.junctionId &&
+        irActiveJunction.lifecycle ==
+            IR_JUNCTION_LIFECYCLE_COMPLETED &&
+        irActiveJunction.turnCommandSent &&
+        irActiveJunction.turnExecutionComplete &&
+        !irActiveJunction.completionAcknowledged;
+
+    if (validAcknowledgement) {
+
+        // Record successful completion acknowledgement.
+        irActiveJunction.completionAcknowledged = true;
+
+        irActiveJunction.lifecycle =
+            IR_JUNCTION_LIFECYCLE_ACKNOWLEDGED;
+
+        // ----------------------------------
+        // RELEASE ACTIVE JUNCTION MEMORY
+        // ----------------------------------
+
+        irActiveJunction.active = false;
+
+        irActiveJunction.recoveryRequired = false;
+
+        // ----------------------------------
+        // RESET JUNCTION CLASSIFICATION
+        // ----------------------------------
+
+        irJunctionState =
+            IR_JUNCTION_STATE_NONE;
+
+        irJunctionAvailableExits =
+            IR_JUNCTION_EXIT_NONE;
+
+        irJunctionType =
+            IR_JUNCTION_NONE;
+
+        irJunctionSelectedDirection =
+            IR_JUNCTION_EXIT_NONE;
+
+        irJunctionCandidateCount = 0;
+        irJunctionLineLossCount = 0;
+        irJunctionStraightReacquireCount = 0;
+
+        irJunctionCaptureMask = 0;
+        irJunctionEntryMask = 0;
+        irJunctionCandidateStartedUs = 0;
+
+        // ----------------------------------
+        // RESET PATH-EVENT MEMORY
+        // ----------------------------------
+
+        irPathEventLatched = false;
+
+        irPathEvent =
+            IR_PATH_EVENT_NONE;
+
+        irPathEventCaptureMask = 0;
+        irPathEventTimestampUs = 0;
+
+        irPathCandidateStartMask = 0;
+        irPathCandidateStartedUs = 0;
+
+        irStraightRightCenteredCount = 0;
+        // Command successfully processed.
+        commandHandled = true;
+    }
+}
+            // ----------------------------------
+            // UPDATE ACCEPTED COMMAND SEQUENCE
+            // ----------------------------------
+
+            if (commandHandled) {
+
+                spiLastAcceptedCommandSequence =
+                    incomingSequence;
+
+                spiHasAcceptedCommandSequence = true;
+            }
+        }
+    }
+
+    // --------------------------------------
+    // RELEASE RECEIVE BUFFER
+    // --------------------------------------
+
+    uint8_t savedSREG = SREG;
+    cli();
+
+    spiCommandFrameReady = false;
+    spiRxTransactionComplete = false;
+    spiRxFrameLength = 0;
+    spiRxOverflow = false;
+    spiRxIndex = 0;
+
+    SREG = savedSREG;
+}
+
+// ==========================================
+// PREPARE COMPACT TELEMETRY FRAME
+// ==========================================
+
+void prepareIRTransmissionPacket() {
+
+    // Select inactive transmission buffer
+    uint8_t buildBuffer = spiActiveBuffer ^ 1;
+
+    uint8_t savedSREG = SREG;
+    cli();
+
+    bool bufferBusy =
+        spiSendingPacket &&
+        (spiSendingBufferIndex == buildBuffer);
+
+    SREG = savedSREG;
+
+    if (bufferBusy) {
+        return;
+    }
+
+    volatile uint8_t *packet =
+        spiIrTxBuffer[buildBuffer];
+
+    // BYTE 0: HEADER
+    packet[0] = SPI_IR_PACKET_HEADER;
+
+    // BYTE 1: PROTOCOL VERSION
+    packet[1] = SPI_PROTOCOL_VERSION;
+
+    // BYTE 2: SAMPLE SEQUENCE
+    packet[2] = spiSequence;
+
+
+    // BYTE 3: STATUS FLAGS
+
+    uint8_t statusFlags = 0;
+
+    if (irSensorDataHealthy)       statusFlags |= (1U << 0);
+    if (irCalibrationValid)        statusFlags |= (1U << 1);
+    if (irMeasurementValid)        statusFlags |= (1U << 2);
+    if (irLinePositionValid)       statusFlags |= (1U << 3);
+    if (irPositionSupportValid)    statusFlags |= (1U << 4);
+    if (irPatternAmbiguous)        statusFlags |= (1U << 5);
+    if (irPathEventLatched)        statusFlags |= (1U << 6);
+    if (irActiveJunction.active)   statusFlags |= (1U << 7);
+
+    packet[3] = statusFlags;
+
+
+    // BYTE 4: LINE STATE
+    packet[4] = (uint8_t)irLineState;
+
+
+    // BYTES 5-6: SIGNED LINE POSITION (um)
+
+    int16_t positionUm =
+        irLinePositionValid ? irLinePositionUm : 0;
+
+    uint16_t positionBits = (uint16_t)positionUm;
+
+    packet[5] = (uint8_t)(positionBits & 0xFFU);
+    packet[6] = (uint8_t)(positionBits >> 8);
+
+
+    // BYTE 7: COMBINED CONFIDENCE (0-255)
+
+    uint16_t confidence = irCombinedConfidence;
+
+    if (confidence > 1000) {
+        confidence = 1000;
+    }
+
+    packet[7] = (uint8_t)(
+        ((uint32_t)confidence * 255UL + 500UL) / 1000UL
+    );
+
+
+    // BYTE 8: SENSOR FAULT MASK
+    packet[8] = irSensorFaultMask;
+
+
+    // BYTE 9: CURRENT SENSOR MASK
+    packet[9] = irCurrentSensorMask;
+
+
+    // BYTES 10-11: ACTIVE JUNCTION ID
+
+    uint16_t junctionId =
+        irActiveJunction.active
+            ? irActiveJunction.junctionId
+            : 0;
+
+    packet[10] = (uint8_t)(junctionId & 0xFFU);
+    packet[11] = (uint8_t)(junctionId >> 8);
+
+
+    // BYTE 12: SOURCE + PATH EVENT + TOPOLOGY
+
+    uint8_t source =
+        irActiveJunction.active
+            ? (uint8_t)irActiveJunction.source
+            : IR_JUNCTION_RECORD_SOURCE_NONE;
+
+    uint8_t pathEvent = (uint8_t)irPathEvent;
+
+    uint8_t junctionType =
+        irActiveJunction.active
+            ? (uint8_t)irActiveJunction.junctionType
+            : IR_JUNCTION_UNKNOWN;
+
+    packet[12] =
+        (source & 0x03U) |
+        ((pathEvent & 0x07U) << 2) |
+        ((junctionType & 0x07U) << 5);
+
+
+    // BYTE 13: LIFECYCLE + SELECTED DIRECTION
+
+    uint8_t lifecycle =
+        irActiveJunction.active
+            ? (uint8_t)irActiveJunction.lifecycle
+            : IR_JUNCTION_LIFECYCLE_IDLE;
+
+    uint8_t direction =
+        irActiveJunction.active
+            ? (uint8_t)irActiveJunction.selectedDirection
+            : IR_JUNCTION_EXIT_NONE;
+
+    packet[13] =
+        (lifecycle & 0x0FU) |
+        ((direction & 0x07U) << 4);
+
+
+    // BYTE 14: EXITS + JUNCTION FLAGS
+
+    uint8_t exits =
+        irActiveJunction.active
+            ? irActiveJunction.availableExits
+            : IR_JUNCTION_EXIT_NONE;
+
+    uint8_t recordFlags = exits & 0x07U;
+
+    if (irActiveJunction.active) {
+
+        if (irActiveJunction.recoveryRequired)
+            recordFlags |= (1U << 3);
+
+        if (irActiveJunction.turnCommandSent)
+            recordFlags |= (1U << 4);
+
+        if (irActiveJunction.turnExecutionComplete)
+            recordFlags |= (1U << 5);
+
+        if (irActiveJunction.completionAcknowledged)
+            recordFlags |= (1U << 6);
+    }
+
+    packet[14] = recordFlags;
+
+
+    // BYTE 15: JUNCTION STATE + DEAD-END STATE
+
+    packet[15] =
+        ((uint8_t)irJunctionState & 0x07U) |
+        (((uint8_t)irDeadEndRecoveryState & 0x07U) << 3);
+
+
+    // BYTE 16: RESERVED FOR FUTURE EXTENSION
+    // UNO timestamps frame reception locally.
+    // BYTE 16: COMMAND ACKNOWLEDGEMENT VALIDITY
+
+    packet[16] =spiHasAcceptedCommandSequence ? 0x01 : 0x00;
+
+
+    // BYTE 17: LAST ACCEPTED UNO COMMAND SEQUENCE
+    packet[17] = spiLastAcceptedCommandSequence;
+
+
+    // BYTE 18: CRC-8/ATM
+    packet[18] = calculateSPIcrc8(packet, 18);
+
+
+    // Increment sequence for the next new frame
+    spiSequence++;
+
+
+    // Publish completed frame atomically
+
+    savedSREG = SREG;
+    cli();
+
+    spiActiveBuffer = buildBuffer;
+
+    SREG = savedSREG;
+}
+
+// Check separation between black and white ranges
+
+bool irRangesAreSeparated(
+    uint16_t blackMin,
+    uint16_t blackMax,
+    uint16_t whiteMin,
+    uint16_t whiteMax
+) {
+
+    // Black readings are lower than white readings
+    bool blackIsLower =
+        ((uint32_t)blackMax + IR_MIN_RANGE_GAP < whiteMin);
+
+    // White readings are lower than black readings
+    bool whiteIsLower =
+        ((uint32_t)whiteMax + IR_MIN_RANGE_GAP < blackMin);
+
+    return blackIsLower || whiteIsLower;
+}
+
+
+// Calculate calibration checksum
+
+uint16_t calculateIRChecksum(
+    const IRCalibrationRecord &record
+) {
+
+    uint32_t hash = 2166136261UL;
+
+    hash = (hash ^ record.magic) * 16777619UL;
+    hash = (hash ^ record.version) * 16777619UL;
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        hash = (hash ^ record.blackMin[i]) * 16777619UL;
+        hash = (hash ^ record.blackMax[i]) * 16777619UL;
+
+        hash = (hash ^ record.whiteMin[i]) * 16777619UL;
+        hash = (hash ^ record.whiteMax[i]) * 16777619UL;
+    }
+
+    return (uint16_t)(hash ^ (hash >> 16));
+}
+
+
+// Validate complete calibration record
+
+bool isIRCalibrationValid(
+    const IRCalibrationRecord &record
+) {
+
+    if (record.magic != IR_EEPROM_MAGIC) {
+        return false;
+    }
+
+    if (record.version != IR_EEPROM_VERSION) {
+        return false;
+    }
+
+    if (record.checksum != calculateIRChecksum(record)) {
+        return false;
+    }
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        if (record.blackMin[i] > 1023 ||
+            record.blackMax[i] > 1023 ||
+            record.whiteMin[i] > 1023 ||
+            record.whiteMax[i] > 1023) {
+
+            return false;
+        }
+
+        if (record.blackMin[i] > record.blackMax[i] ||
+            record.whiteMin[i] > record.whiteMax[i]) {
+
+            return false;
+        }
+
+        if (!irRangesAreSeparated(
+                record.blackMin[i],
+                record.blackMax[i],
+                record.whiteMin[i],
+                record.whiteMax[i])) {
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// ==========================================
+// CONFIDENCE ESTIMATION — COMPONENT 1
+// CALIBRATION SEPARATION QUALITY
+// ==========================================
+
+bool calculateIRCalibrationQuality() {
+
+    // Calibration must already be valid
+    if (!irCalibrationValid ||
+        !isIRCalibrationValid(irCalibration)) {
+
+        for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+            irCalibrationQuality[i] = 0;
+        }
+
+        return false;
+    }
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        // Retrieve stored calibration ranges
+        uint16_t whiteMin = irCalibration.whiteMin[i];
+        uint16_t whiteMax = irCalibration.whiteMax[i];
+
+        uint16_t blackMin = irCalibration.blackMin[i];
+        uint16_t blackMax = irCalibration.blackMax[i];
+
+        uint32_t separation = 0;
+
+        // Width of each calibration range
+        uint32_t whiteSpan = whiteMax - whiteMin;
+        uint32_t blackSpan = blackMax - blackMin;
+
+
+        // ==================================
+        // DETERMINE CALIBRATION POLARITY
+        // ==================================
+
+        if (blackMin > whiteMax) {
+
+            // White readings are lower
+            separation = blackMin - whiteMax;
+        }
+
+        else if (whiteMin > blackMax) {
+
+            // White readings are higher
+            separation = whiteMin - blackMax;
+        }
+
+        else {
+
+            irCalibrationQuality[i] = 0;
+            return false;
+        }
+
+
+        // ==================================
+        // CALCULATE QUALITY SCORE
+        // ==================================
+
+        uint32_t denominator =
+            separation + whiteSpan + blackSpan;
+
+        if (denominator == 0) {
+
+            irCalibrationQuality[i] = 0;
+            return false;
+        }
+
+        uint32_t score =
+            (separation * 100UL) / denominator;
+
+        // Limit score to 0–100
+        if (score > 100) {
+            score = 100;
+        }
+
+        irCalibrationQuality[i] = (uint8_t)score;
+    }
+
+    return true;
+}
+// ==========================================
+// IR CALIBRATION QUALITY DIAGNOSTICS
+// ==========================================
+
+void printIRCalibrationQuality() {
+
+    if (!irCalibrationValid) {
+
+        Serial.println(F("IR CALIBRATION QUALITY: INVALID"));
+        return;
+    }
+
+    Serial.println();
+    Serial.println(F("===== IR SENSOR QUALITY ====="));
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        Serial.print(F("IR"));
+        Serial.print(i + 1);
+
+        Serial.print(F(" Quality: "));
+
+        Serial.print(irCalibrationQuality[i]);
+
+        Serial.println(F("/100"));
+    }
+
+    Serial.println(F("============================="));
+}
+// ==========================================
+// MAJOR 2 — STEP 2.2B
+// SURFACE RANGE CAPTURE
+// ==========================================
+
+void captureIRSurface(
+    uint16_t destinationMin[IR_SENSOR_COUNT],
+    uint16_t destinationMax[IR_SENSOR_COUNT],
+    const __FlashStringHelper *surfaceName
+) {
+
+    // Initialize minimum and maximum values
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        destinationMin[i] = 1023;
+        destinationMax[i] = 0;
+    }
+
+    Serial.print(F("Capturing "));
+    Serial.println(surfaceName);
+
+    Serial.println(
+        F("Keep all sensors over this surface and move slowly.")
+    );
+
+    for (uint16_t sample = 0;
+         sample < IR_CALIBRATION_SAMPLES;
+         sample++) {
+
+        // Read all six IR sensors
+        acquireIRRaw();
+
+        for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+            if (irRaw[i] < destinationMin[i]) {
+                destinationMin[i] = irRaw[i];
+            }
+
+            if (irRaw[i] > destinationMax[i]) {
+                destinationMax[i] = irRaw[i];
+            }
+        }
+
+        delay(IR_CAPTURE_INTERVAL_MS);
+    }
+
+    Serial.print(surfaceName);
+    Serial.println(F(" capture completed."));
+
+    // Display captured ranges
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        Serial.print(F("S"));
+        Serial.print(i + 1);
+
+        Serial.print(F(" Min: "));
+        Serial.print(destinationMin[i]);
+
+        Serial.print(F(" Max: "));
+        Serial.println(destinationMax[i]);
+    }
+}
+// ==========================================
+// EEPROM CALIBRATION STORAGE
+// ==========================================
+
+bool saveIRCalibrationToEEPROM() {
+
+    bool allSensorsValid = true;
+
+    Serial.println();
+    Serial.println(F("CHECKING CALIBRATION RANGES"));
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        bool separated = irRangesAreSeparated(
+            irCalibration.blackMin[i],
+            irCalibration.blackMax[i],
+            irCalibration.whiteMin[i],
+            irCalibration.whiteMax[i]
+        );
+
+        Serial.print(F("S"));
+        Serial.print(i + 1);
+
+        Serial.print(F(" | BLACK: "));
+        Serial.print(irCalibration.blackMin[i]);
+        Serial.print(F("-"));
+        Serial.print(irCalibration.blackMax[i]);
+
+        Serial.print(F(" | WHITE: "));
+        Serial.print(irCalibration.whiteMin[i]);
+        Serial.print(F("-"));
+        Serial.print(irCalibration.whiteMax[i]);
+
+        if (!separated) {
+
+            allSensorsValid = false;
+
+            Serial.println(F(" | REJECTED: RANGES OVERLAP"));
+        }
+
+        else {
+
+            if (irCalibration.blackMax[i] <
+                irCalibration.whiteMin[i]) {
+
+                Serial.println(F(" | BLACK IS LOWER"));
+            }
+
+            else {
+
+                Serial.println(F(" | BLACK IS HIGHER"));
+            }
+        }
+    }
+
+    if (!allSensorsValid) {
+
+        Serial.println();
+        Serial.println(F("CALIBRATION REJECTED."));
+
+        Serial.println(
+            F("Repeat W or B with better surface coverage.")
+        );
+
+        return false;
+    }
+
+    // Prepare calibration record
+    irCalibration.magic = IR_EEPROM_MAGIC;
+    irCalibration.version = IR_EEPROM_VERSION;
+
+    irCalibration.checksum =
+        calculateIRChecksum(irCalibration);
+
+    // Write calibration to EEPROM
+    EEPROM.put(IR_EEPROM_ADDRESS, irCalibration);
+
+    // Read back and verify
+    IRCalibrationRecord verification;
+
+    EEPROM.get(IR_EEPROM_ADDRESS, verification);
+
+    if (isIRCalibrationValid(verification)) {
+
+        irCalibration = verification;
+
+        irCalibrationValid = true;
+        irCalibrationMode = false;
+        calculateIRCalibrationQuality();
+        printIRCalibrationQuality();
+        Serial.println();
+        Serial.println(
+            F("IR CALIBRATION SAVED SUCCESSFULLY.")
+        );
+
+        return true;
+    }
+
+    Serial.println(F("EEPROM VERIFICATION FAILED."));
+
+    irCalibrationValid = false;
+
+    return false;
+}
+// ==========================================
+// MAJOR 2 — STEP 2.2C
+// LOAD CALIBRATION FROM EEPROM
+// ==========================================
+
+void loadIRCalibrationFromEEPROM() {
+
+    EEPROM.get(IR_EEPROM_ADDRESS, irCalibration);
+
+    if (isIRCalibrationValid(irCalibration)) {
+
+        irCalibrationValid = true;
+        calculateIRCalibrationQuality();
+        printIRCalibrationQuality();
+        Serial.println(
+            F("Valid IR calibration loaded from EEPROM.")
+        );
+    }
+
+    else {
+
+        irCalibrationValid = false;
+
+        Serial.println(
+            F("No valid IR calibration found.")
+        );
+        calculateIRCalibrationQuality();
+        Serial.println(
+            F("Send C to start calibration.")
+        );
+    }
+}
+// ==========================================
+// MAJOR 2 — STEP 2.2D
+// SERIAL CALIBRATION CONTROLLER
+// ==========================================
+
+void handleIRCalibrationSerial() {
+
+    while (Serial.available() > 0) {
+
+        char command = Serial.read();
+
+        // Ignore line endings and spaces
+        if (command == '\n' ||
+            command == '\r' ||
+            command == ' ') {
+
+            continue;
+        }
+
+        // Convert lowercase to uppercase
+        if (command >= 'a' && command <= 'z') {
+
+            command = command - 'a' + 'A';
+        }
+// ========================================
+// TEMPORARY MOTOR BENCH TEST COMMANDS
+// ========================================
+
+
+// ENTER MOTOR TEST MODE
+
+if (command == 'T') {
+
+    stopMotorBenchPulse();
+
+    motorBenchTestEnabled = true;
+
+    motorCommandRunning = false;
+
+    motorCommandSequenceInitialized = false;
+
+    Serial.println();
+
+    Serial.println(
+        F("MOTOR BENCH TEST MODE ENABLED")
+    );
+
+    Serial.println(
+        F("1=LEFT+ 2=RIGHT+ 3=BOTH+")
+    );
+
+    Serial.println(
+        F("4=LEFT- 5=RIGHT- 0=STOP")
+    );
+
+    Serial.println(
+        F("Q=EXIT TEST MODE")
+    );
+
+    continue;
+}
+
+
+// EXIT MOTOR TEST MODE
+
+if (command == 'Q') {
+
+    stopMotorBenchPulse();
+
+    motorBenchTestEnabled = false;
+
+    motorCommandRunning = false;
+
+    motorCommandSequenceInitialized = false;
+
+    Serial.println(
+        F("MOTOR BENCH TEST MODE DISABLED")
+    );
+
+    continue;
+}
+
+
+// IMMEDIATE STOP
+
+if (command == '0') {
+
+    stopMotorBenchPulse();
+
+    Serial.println(
+        F("MANUAL STOP: STBY LOW")
+    );
+
+    continue;
+}
+
+
+// ALL OTHER MOTOR TEST COMMANDS
+
+if (
+    command >= '1' &&
+    command <= '5'
+) {
+
+    if (!motorBenchTestEnabled) {
+
+        Serial.println(
+            F("SEND T TO ENTER MOTOR TEST MODE")
+        );
+
+        continue;
+    }
+
+
+    switch (command) {
+
+        // LEFT MOTOR — POSITIVE ELECTRICAL DIRECTION
+
+        case '1':
+
+            startMotorBenchPulse(
+                MOTOR_BENCH_TEST_PWM,
+                0
+            );
+
+            Serial.println(
+                F("TEST LEFT MOTOR A: POSITIVE")
+            );
+
+            break;
+
+
+        // RIGHT MOTOR — POSITIVE ELECTRICAL DIRECTION
+
+        case '2':
+
+            startMotorBenchPulse(
+                0,
+                MOTOR_BENCH_TEST_PWM
+            );
+
+            Serial.println(
+                F("TEST RIGHT MOTOR B: POSITIVE")
+            );
+
+            break;
+
+
+        // BOTH MOTORS — POSITIVE ELECTRICAL DIRECTION
+
+        case '3':
+
+            startMotorBenchPulse(
+                MOTOR_BENCH_TEST_PWM,
+                MOTOR_BENCH_TEST_PWM
+            );
+
+            Serial.println(
+                F("TEST BOTH MOTORS: POSITIVE")
+            );
+
+            break;
+
+
+        // LEFT MOTOR — REVERSE ELECTRICAL DIRECTION
+
+        case '4':
+
+            startMotorBenchPulse(
+                -MOTOR_BENCH_TEST_PWM,
+                0
+            );
+
+            Serial.println(
+                F("TEST LEFT MOTOR A: REVERSE")
+            );
+
+            break;
+
+
+        // RIGHT MOTOR — REVERSE ELECTRICAL DIRECTION
+
+        case '5':
+
+            startMotorBenchPulse(
+                0,
+                -MOTOR_BENCH_TEST_PWM
+            );
+
+            Serial.println(
+                F("TEST RIGHT MOTOR B: REVERSE")
+            );
+
+            break;
+    }
+
+    continue;
+}
+
+        // START CALIBRATION
+        if (command == 'C') {
+
+            irCalibrationMode = true;
+
+            irCalibrationValid = false;
+
+            irWhiteCaptured = false;
+            irBlackCaptured = false;
+
+            Serial.println();
+            Serial.println(F("IR CALIBRATION STARTED"));
+
+            Serial.println(
+                F("Place all six sensors over WHITE.")
+            );
+
+            Serial.println(
+                F("Send W when ready.")
+            );
+        }
+
+        // CAPTURE WHITE
+        else if (command == 'W') {
+
+            if (!irCalibrationMode) {
+
+                Serial.println(F("Send C first."));
+
+                continue;
+            }
+
+            captureIRSurface(
+                irCalibration.whiteMin,
+                irCalibration.whiteMax,
+                F("WHITE")
+            );
+
+            irWhiteCaptured = true;
+            irBlackCaptured = false;
+
+            Serial.println(
+                F("Now place all six sensors over BLACK.")
+            );
+
+            Serial.println(
+                F("Send B when ready.")
+            );
+        }
+
+        // CAPTURE BLACK
+        else if (command == 'B') {
+
+            if (!irCalibrationMode) {
+
+                Serial.println(F("Send C first."));
+
+                continue;
+            }
+
+            if (!irWhiteCaptured) {
+
+                Serial.println(
+                    F("Capture WHITE first using W.")
+                );
+
+                continue;
+            }
+
+            captureIRSurface(
+                irCalibration.blackMin,
+                irCalibration.blackMax,
+                F("BLACK")
+            );
+
+            irBlackCaptured = true;
+
+            saveIRCalibrationToEEPROM();
+        }
+
+        // CANCEL CALIBRATION
+        else if (command == 'X') {
+
+            irCalibrationMode = false;
+
+            irWhiteCaptured = false;
+            irBlackCaptured = false;
+
+            Serial.println(
+                F("Calibration cancelled. Reloading EEPROM.")
+            );
+
+            loadIRCalibrationFromEEPROM();
+        }
+    }
+}
+
+// ========================================
+// SPI SLAVE TRANSFER INTERRUPT
+// REQUEST-BYTE PROTOCOL
+// (kept as short as possible so it can keep up
+//  with the Uno master at 1 MHz, no gaps)
+// ========================================
+// ========================================
+// SPI SLAVE TRANSFER INTERRUPT
+// TRANSMIT LIVE IR DATA
+// ========================================
+
+// ========================================
+// STAGE 3 — SPI SLAVE TRANSFER INTERRUPT
+// SUPPORTS BOTH SPI PROTOCOLS
+// ========================================
+
+ISR(SPI_STC_vect) {
+
+#if SPI_DEBUG
+    spiIsrCount++;
+#endif
+
+    uint8_t receivedByte = SPDR;
+
+
+    // ====================================
+    // 1. MOTOR COMMAND TRANSACTION
+    // ====================================
+
+    if (spiMotorTransactionSelected) {
+
+        if (spiReceivingMotorPacket) {
+
+            uint8_t rxIndex = spiMotorRxIndex;
+
+
+            if (rxIndex < SPI_MOTOR_PACKET_SIZE) {
+
+                spiMotorRxBuffer[rxIndex] = receivedByte;
+
+                spiMotorRxIndex = rxIndex + 1;
+            }
+
+            else {
+
+                spiMotorRxOverflow = true;
+            }
+        }
+
+        // Motor transaction is receive-only.
+
+        SPDR = 0x00;
+    }
+
+
+    // ====================================
+    // 2. EXISTING TELEMETRY TRANSACTION
+    // ====================================
+
+    else if (spiSendingPacket) {
+
+        // Capture existing UNO lifecycle command.
+
+        if (spiRxAccepting) {
+
+            uint8_t rxIndex = spiRxIndex;
+
+            if (rxIndex < SPI_COMMAND_FRAME_SIZE) {
+
+                spiRxCommandBuffer[rxIndex] = receivedByte;
+
+                rxIndex++;
+
+                spiRxIndex = rxIndex;
+
+
+                if (rxIndex == SPI_COMMAND_FRAME_SIZE) {
+
+                    spiRxFrameLength = rxIndex;
+
+                    spiCommandFrameReady = true;
+
+                    spiRxAccepting = false;
+                }
+            }
+
+            else {
+
+                spiRxOverflow = true;
+
+                spiRxAccepting = false;
+            }
+        }
+
+
+        // Continue transmitting existing IR telemetry.
+
+        uint8_t txIndex = spiTxIndex;
+
+        if (txIndex < SPI_IR_PACKET_SIZE) {
+
+            uint8_t buffer = spiSendingBufferIndex;
+
+            SPDR = spiIrTxBuffer[buffer][txIndex];
+
+            spiTxIndex = txIndex + 1;
+        }
+
+        else {
+
+            spiSendingPacket = false;
+
+            spiTxIndex = 0;
+
+            spiTxFrameComplete = true;
+
+            SPDR = 0x00;
+        }
+    }
+
+
+    // ====================================
+    // 3. WAIT FOR A NEW REQUEST BYTE
+    // ====================================
+
+    else {
+
+        // --------------------------------
+        // REQUEST A: EXISTING TELEMETRY
+        // --------------------------------
+
+        if (receivedByte == SPI_REQUEST_BYTE) {
+
+            uint8_t buffer = spiActiveBuffer;
+
+            spiSendingBufferIndex = buffer;
+
+            SPDR = spiIrTxBuffer[buffer][0];
+
+            spiTxIndex = 1;
+
+            spiSendingPacket = true;
+        }
+
+
+        // --------------------------------
+        // REQUEST B: MOTOR COMMAND
+        // --------------------------------
+
+        else if (
+            receivedByte == SPI_MOTOR_REQUEST_BYTE
+        ) {
+
+            spiMotorTransactionSelected = true;
+
+            // Prevent this transaction from being
+            // interpreted as a lifecycle command.
+
+            spiRxAccepting = false;
+
+
+            if (!spiMotorCommandFrameReady) {
+
+                spiReceivingMotorPacket = true;
+
+                spiMotorRxIndex = 0;
+
+                spiMotorRxOverflow = false;
+            }
+
+            else {
+
+                // Previous motor frame has not yet
+                // been processed. Reject this frame.
+
+                spiReceivingMotorPacket = false;
+            }
+
+
+            SPDR = 0x00;
+        }
+
+
+        // --------------------------------
+        // UNKNOWN REQUEST
+        // --------------------------------
+
+        else {
+
+            SPDR = 0x00;
+        }
+    }
+}
+
+
+// ========================================
+// CHIP SELECT (SS = D10 = PB2) PIN-CHANGE INTERRUPT
+// - Resets the protocol state at the start and end of
+//   every transaction.
+// - Pauses the Timer0 overflow interrupt (millis/micros)
+//   while SS is LOW, so it cannot delay the SPI ISR.
+//   The overflow flag stays latched, so no time is lost.
+// ========================================
+
+// ========================================
+// STAGE 3 — CHIP SELECT STATE MANAGEMENT
+// ========================================
+
+ISR(PCINT0_vect) {
+
+    // ====================================
+    // SS HIGH — TRANSACTION COMPLETED
+    // ====================================
+
+    if (PINB & _BV(PINB2)) {
+
+
+        // =================================
+        // MOTOR COMMAND TRANSACTION
+        // =================================
+
+        if (spiMotorTransactionSelected) {
+
+            if (
+                spiReceivingMotorPacket &&
+                spiMotorRxIndex == SPI_MOTOR_PACKET_SIZE &&
+                !spiMotorRxOverflow &&
+                !spiMotorCommandFrameReady
+            ) {
+
+                spiMotorCommandFrameReady = true;
+            }
+
+
+            spiMotorTransactionSelected = false;
+
+            spiReceivingMotorPacket = false;
+
+            spiMotorRxIndex = 0;
+
+            spiMotorRxOverflow = false;
+
+
+            // Reset only temporary transfer state.
+            // Do not disturb the lifecycle receive buffer.
+
+            spiSendingPacket = false;
+
+            spiTxIndex = 0;
+
+            spiTxFrameComplete = false;
+
+            spiRxAccepting = false;
+
+            spiRxIndex = 0;
+        }
+
+
+        // =================================
+        // EXISTING TELEMETRY TRANSACTION
+        // =================================
+
+        else {
+
+            if (
+                spiCommandFrameReady &&
+                spiRxFrameLength == SPI_COMMAND_FRAME_SIZE &&
+                !spiRxOverflow &&
+                spiTxFrameComplete
+            ) {
+
+                spiRxTransactionComplete = true;
+            }
+
+            else if (!spiRxTransactionComplete) {
+
+                spiCommandFrameReady = false;
+
+                spiRxTransactionComplete = false;
+
+                spiRxFrameLength = 0;
+
+                spiRxIndex = 0;
+
+                spiRxOverflow = false;
+            }
+
+
+            spiSendingPacket = false;
+
+            spiTxIndex = 0;
+
+            spiTxFrameComplete = false;
+
+            spiRxAccepting = false;
+
+            spiRxIndex = 0;
+        }
+    }
+
+
+    // ====================================
+    // SS LOW — NEW TRANSACTION
+    // ====================================
+
+    else {
+
+        spiSendingPacket = false;
+
+        spiTxIndex = 0;
+
+        spiTxFrameComplete = false;
+
+
+        // Reset motor transaction staging.
+        // Do not erase a completed pending frame.
+
+        spiMotorTransactionSelected = false;
+
+        spiReceivingMotorPacket = false;
+
+        spiMotorRxIndex = 0;
+
+        spiMotorRxOverflow = false;
+
+
+        spiRxIndex = 0;
+
+
+        if (!spiCommandFrameReady) {
+
+            spiRxFrameLength = 0;
+
+            spiRxOverflow = false;
+
+            spiRxAccepting = true;
+
+            spiRxTransactionComplete = false;
+        }
+
+        else {
+
+            // Protect pending lifecycle command.
+
+            spiRxAccepting = false;
+        }
+
+
+        SPDR = 0x00;
+    }
+}
+// ========================================
+// MOTOR NUMERIC VALIDATION
+// ========================================
+
+static bool motorIsFiniteFloat(float value) {
+
+    return (
+        value == value &&
+        value <= FLT_MAX &&
+        value >= -FLT_MAX
+    );
+}
+// ========================================
+// L298N — MOTOR OUTPUTS OFF
+// ========================================
+
+static void motorOutputsOff() {
+
+    // Disable both bridges first.
+
+    analogWrite(L298_ENA, 0);
+    analogWrite(L298_ENB, 0);
+
+
+    // Clear direction inputs.
+
+    digitalWrite(L298_IN1, LOW);
+    digitalWrite(L298_IN2, LOW);
+
+    digitalWrite(L298_IN3, LOW);
+    digitalWrite(L298_IN4, LOW);
+}
+
+
+// ========================================
+// L298N — MOTOR DRIVER STOP
+// ========================================
+
+void motorDriverStop() {
+
+    // Software disable.
+
+    motorDriverEnabled = false;
+
+    // ENA and ENB LOW disable both bridges.
+
+    motorOutputsOff();
+}
+
+
+// ========================================
+// L298N — MOTOR DRIVER ENABLE
+// ========================================
+
+void motorDriverSetEnabled(bool enabled) {
+
+    if (!enabled) {
+
+        motorDriverStop();
+
+        return;
+    }
+
+    // Initialise both channels at zero output.
+
+    motorOutputsOff();
+
+    // Permit subsequent motor commands.
+
+    motorDriverEnabled = true;
+}
+
+
+// ========================================
+// MAJOR 4.1 — INITIALIZE L298N
+// ========================================
+
+void initializeMotorDriver() {
+
+    // Speed enable pins.
+
+    pinMode(L298_ENA, OUTPUT);
+    pinMode(L298_ENB, OUTPUT);
+
+
+    // Left direction pins.
+
+    pinMode(L298_IN1, OUTPUT);
+    pinMode(L298_IN2, OUTPUT);
+
+
+    // Right direction pins.
+
+    pinMode(L298_IN3, OUTPUT);
+    pinMode(L298_IN4, OUTPUT);
+
+
+    // Begin in disabled state.
+
+    motorDriverEnabled = false;
+
+    motorOutputsOff();
+}
+// ========================================
+// MAJOR 4.2 — MOTOR PWM CALIBRATION
+// ========================================
+
+int16_t calibrateMotorPWM(
+    int16_t command,
+    uint8_t startPWM,
+    uint8_t trim
+) {
+
+    int32_t value = command;
+
+    // Limit requested command.
+
+    if (value > 255) value = 255;
+
+    if (value < -255) value = -255;
+
+
+    if (value == 0 || trim == 0) {
+
+        return 0;
+    }
+
+
+    bool reverse = (value < 0);
+
+
+    uint16_t magnitude =
+
+        (uint16_t)(
+            reverse ? -value : value
+        );
+
+
+    if (startPWM > MOTOR_PWM_MAX) {
+
+        startPWM = MOTOR_PWM_MAX;
+    }
+
+
+    // Limit trim to 150%.
+
+    if (trim > 150) {
+
+        trim = 150;
+    }
+
+
+    // Apply relative motor compensation.
+
+    uint16_t effort =
+
+        (uint16_t)(
+            ((uint32_t)magnitude * trim + 50UL) / 100UL
+        );
+
+
+    if (effort > 255) {
+
+        effort = 255;
+    }
+
+
+    // Map effort into usable PWM range.
+
+    uint16_t pwm =
+
+        startPWM +
+
+        (uint16_t)(
+            (
+                (uint32_t)effort *
+                (MOTOR_PWM_MAX - startPWM)
+                + 127UL
+            ) / 255UL
+        );
+
+
+    if (pwm > MOTOR_PWM_MAX) {
+
+        pwm = MOTOR_PWM_MAX;
+    }
+
+
+    return reverse ? -(int16_t)pwm : (int16_t)pwm;
+}
+// ========================================
+// MAJOR 4.1 — SIGNED MOTOR OUTPUT
+// ========================================
+
+// ========================================
+// MAJOR 4.1 — L298N SIGNED MOTOR OUTPUT
+// ========================================
+
+void setL298NMotor(
+    uint8_t in1,
+    uint8_t in2,
+    uint8_t enablePin,
+    int16_t command
+) {
+
+    // Limit command.
+
+    if (command > 255) {
+
+        command = 255;
+    }
+
+    else if (command < -255) {
+
+        command = -255;
+    }
+
+
+    // Always disable PWM before changing direction.
+
+    analogWrite(enablePin, 0);
+
+
+    // Reject output when driver is disabled.
+
+    if (!motorDriverEnabled) {
+
+        digitalWrite(in1, LOW);
+        digitalWrite(in2, LOW);
+
+        return;
+    }
+
+
+    if (command > 0) {
+
+        digitalWrite(in1, HIGH);
+        digitalWrite(in2, LOW);
+
+    }
+
+    else if (command < 0) {
+
+        digitalWrite(in1, LOW);
+        digitalWrite(in2, HIGH);
+
+        command = -command;
+
+    }
+
+    else {
+
+        digitalWrite(in1, LOW);
+        digitalWrite(in2, LOW);
+
+        return;
+    }
+
+
+    // Apply PWM through the L298N enable input.
+
+    analogWrite(
+        enablePin,
+        (uint8_t)command
+    );
+}
+// ========================================
+// LEFT AND RIGHT MOTOR CONTROL
+// ========================================
+// ========================================
+// LEFT AND RIGHT MOTOR CONTROL
+// ========================================
+
+void setLeftMotorPWM(int16_t command) {
+
+    command = calibrateMotorPWM(
+        command,
+        LEFT_MOTOR_START_PWM,
+        LEFT_MOTOR_TRIM
+    );
+
+
+    setL298NMotor(
+        L298_IN1,
+        L298_IN2,
+        L298_ENA,
+        command
+    );
+}
+
+
+void setRightMotorPWM(int16_t command) {
+
+    command = calibrateMotorPWM(
+        command,
+        RIGHT_MOTOR_START_PWM,
+        RIGHT_MOTOR_TRIM
+    );
+
+
+    setL298NMotor(
+        L298_IN3,
+        L298_IN4,
+        L298_ENB,
+        command
+    );
+}
+
+// ========================================
+// TEMPORARY MOTOR BENCH TEST
+// ========================================
+
+
+// Start a short motor-test pulse.
+static void startMotorBenchPulse(
+    int16_t leftCommand,
+    int16_t rightCommand
+) {
+
+    if (!motorBenchTestEnabled) {
+        return;
+    }
+
+
+    // Disable previous output.
+
+    motorDriverStop();
+
+
+    // Enable L298N with both PWM outputs at zero.
+
+    motorDriverSetEnabled(true);
+
+
+    // Apply left and right commands.
+
+    setLeftMotorPWM(leftCommand);
+
+    setRightMotorPWM(rightCommand);
+
+
+    motorBenchPulseStartMs = millis();
+
+    motorBenchPulseActive = true;
+}
+
+
+// Immediate stop.
+
+static void stopMotorBenchPulse() {
+
+    motorBenchPulseActive = false;
+
+    motorDriverStop();
+}
+
+
+// Automatically stop after the test interval.
+
+static void updateMotorBenchPulse() {
+
+    if (!motorBenchPulseActive) {
+        return;
+    }
+
+
+    if (
+        (uint32_t)(
+            millis() - motorBenchPulseStartMs
+        ) >= MOTOR_BENCH_TEST_PULSE_MS
+    ) {
+
+        stopMotorBenchPulse();
+
+        Serial.println(
+F("TEST COMPLETE: MOTOR STOPPED, ENA/ENB LOW")
+        );
+    }
+}
+// ========================================
+// MAJOR 4.3 — DIFFERENTIAL DRIVE COMMAND
+// ========================================
+
+bool setDifferentialDriveCommand(
+    float forwardVelocityMps,
+    float yawRateRadps
+) {
+
+    // ====================================
+    // 1. VALIDATE REQUESTED ROBOT MOTION
+    // ====================================
+
+    if (
+        !motorIsFiniteFloat(forwardVelocityMps) ||
+        !motorIsFiniteFloat(yawRateRadps) ||
+        !motorIsFiniteFloat(wheelTrackWidthM) ||
+        !motorIsFiniteFloat(wheelRadiusM) ||
+        wheelTrackWidthM <= 0.0f ||
+        wheelRadiusM <= 0.0f
+    ) {
+
+        motorDriverStop();
+
+        return false;
+    }
+
+
+if (!motorDriverEnabled) {
+
+    return false;
+}
+
+
+    // ====================================
+    // 2. DIFFERENTIAL DRIVE CONVERSION
+    // ====================================
+
+    float halfTrack = wheelTrackWidthM * 0.5f;
+
+
+    float leftVelocity =
+
+        forwardVelocityMps -
+        halfTrack * yawRateRadps;
+
+
+    float rightVelocity =
+
+        forwardVelocityMps +
+        halfTrack * yawRateRadps;
+
+
+    // ====================================
+    // 3. WHEEL ANGULAR VELOCITY
+    // ====================================
+
+    float leftWheelOmega =
+
+        leftVelocity / wheelRadiusM;
+
+
+    float rightWheelOmega =
+
+        rightVelocity / wheelRadiusM;
+
+
+    if (
+        !motorIsFiniteFloat(leftWheelOmega) ||
+        !motorIsFiniteFloat(rightWheelOmega)
+    ) {
+
+        motorDriverStop();
+
+        return false;
+    }
+
+
+    // ====================================
+    // 4. CURVATURE-PRESERVING SATURATION
+    // ====================================
+
+    float maxWheelOmega =
+
+        fabsf(leftWheelOmega);
+
+
+    if (fabsf(rightWheelOmega) > maxWheelOmega) {
+
+        maxWheelOmega = fabsf(rightWheelOmega);
+    }
+
+
+    if (
+        maxWheelOmega >
+        MOTOR_COMMAND_MAX_WHEEL_RADPS
+    ) {
+
+        float scale =
+
+            MOTOR_COMMAND_MAX_WHEEL_RADPS /
+            maxWheelOmega;
+
+
+        leftWheelOmega *= scale;
+
+        rightWheelOmega *= scale;
+    }
+
+
+    // ====================================
+    // 5. WHEEL SPEED TO PWM
+    // ====================================
+
+    float pwmScale =
+
+        (float)MOTOR_COMMAND_PWM_LIMIT /
+        MOTOR_COMMAND_MAX_WHEEL_RADPS;
+
+
+    float leftPWM =
+
+        leftWheelOmega * pwmScale;
+
+
+    float rightPWM =
+
+        rightWheelOmega * pwmScale;
+
+
+    // Round to nearest integer.
+
+    int16_t leftCommand =
+
+        (int16_t)(
+            leftPWM >= 0.0f ?
+            leftPWM + 0.5f :
+            leftPWM - 0.5f
+        );
+
+
+    int16_t rightCommand =
+
+        (int16_t)(
+            rightPWM >= 0.0f ?
+            rightPWM + 0.5f :
+            rightPWM - 0.5f
+        );
+
+
+    // ====================================
+    // 6. MOTOR MOUNTING POLARITY
+    // ====================================
+
+    leftCommand *= LEFT_MOTOR_POLARITY;
+
+    rightCommand *= RIGHT_MOTOR_POLARITY;
+
+
+    // ====================================
+    // 7. APPLY MOTOR COMMANDS
+    // ====================================
+
+    setLeftMotorPWM(leftCommand);
+
+    setRightMotorPWM(rightCommand);
+
+
+    return true;
+}
+// ========================================
+// STAGE 3 — PROCESS MOTOR COMMAND FRAME
+// ========================================
+
+void processReceivedMotorCommandFrame() {
+
+    // ====================================
+    // 1. CHECK FOR COMPLETE FRAME
+    // ====================================
+
+    if (!spiMotorCommandFrameReady) {
+
+        return;
+    }
+
+
+    uint8_t frame[SPI_MOTOR_PACKET_SIZE];
+
+
+    // ====================================
+    // 2. COPY ISR BUFFER SAFELY
+    // ====================================
+
+    uint8_t savedSREG = SREG;
+
+    cli();
+
+
+    if (!spiMotorCommandFrameReady) {
+
+        SREG = savedSREG;
+
+        return;
+    }
+
+
+    for (
+        uint8_t i = 0;
+        i < SPI_MOTOR_PACKET_SIZE;
+        i++
+    ) {
+
+        frame[i] = spiMotorRxBuffer[i];
+    }
+
+
+    spiMotorCommandFrameReady = false;
+
+    SREG = savedSREG;
+
+
+    // ====================================
+    // 3. HEADER AND VERSION VALIDATION
+    // ====================================
+
+    if (
+        frame[0] != SPI_MOTOR_PACKET_HEADER ||
+        frame[1] != SPI_MOTOR_PACKET_VERSION
+    ) {
+
+        return;
+    }
+
+
+    // ====================================
+    // 4. CRC VALIDATION
+    // ====================================
+
+    uint8_t calculatedCRC =
+
+        calculateSPIcrc8(
+            frame,
+            SPI_MOTOR_PACKET_CRC_INDEX
+        );
+
+
+    if (
+        calculatedCRC !=
+        frame[SPI_MOTOR_PACKET_CRC_INDEX]
+    ) {
+
+        return;
+    }
+
+
+    // ====================================
+    // 5. READ COMMAND VALUES
+    // ====================================
+
+    uint8_t incomingSequence = frame[2];
+
+    uint8_t incomingMode = frame[3];
+
+
+    float forwardVelocityMps = 0.0f;
+
+    float yawRateRadps = 0.0f;
+
+
+    memcpy(
+        &forwardVelocityMps,
+        &frame[4],
+        sizeof(float)
+    );
+
+
+    memcpy(
+        &yawRateRadps,
+        &frame[8],
+        sizeof(float)
+    );
+
+
+    // ====================================
+    // 6. NUMERIC VALIDATION
+    // ====================================
+
+    if (
+        incomingMode > SPI_MOTOR_MODE_RUN ||
+        !motorIsFiniteFloat(forwardVelocityMps) ||
+        !motorIsFiniteFloat(yawRateRadps)
+    ) {
+
+        return;
+    }
+
+
+    // Preserve the current UNO controller's
+    // maximum forward and yaw-rate envelope.
+
+    if (
+        fabsf(forwardVelocityMps) > 0.25f ||
+        fabsf(yawRateRadps) > 1.0f
+    ) {
+
+        return;
+    }
+
+
+    // STOP packets must contain zero velocities.
+
+    if (
+        incomingMode == SPI_MOTOR_MODE_STOP &&
+        (
+            forwardVelocityMps != 0.0f ||
+            yawRateRadps != 0.0f
+        )
+    ) {
+
+        return;
+    }
+
+
+    // ====================================
+    // 7. SEQUENCE VALIDATION
+    // ====================================
+
+    bool sequenceIsNew =
+        !motorCommandSequenceInitialized;
+
+    bool exactDuplicate = false;
+
+
+    if (motorCommandSequenceInitialized) {
+
+        uint8_t difference =
+
+            incomingSequence -
+            motorLastAcceptedSequence;
+
+
+        sequenceIsNew =
+            (difference > 0 && difference < 128);
+
+
+        exactDuplicate =
+
+            incomingSequence == motorLastAcceptedSequence &&
+
+            incomingMode == motorLastAcceptedMode &&
+
+            forwardVelocityMps ==
+                motorLastAcceptedForwardVelocity &&
+
+            yawRateRadps ==
+                motorLastAcceptedYawRate;
+
+
+        if (!sequenceIsNew && !exactDuplicate) {
+
+            return;
+        }
+    }
+
+
+    // ====================================
+    // 8. HANDLE IDENTICAL DUPLICATES
+    // ====================================
+
+    if (exactDuplicate) {
+
+        if (incomingMode == SPI_MOTOR_MODE_STOP) {
+
+            motorDriverStop();
+
+            motorLastValidCommandUs = micros();
+        }
+
+        else if (motorCommandRunning) {
+
+            // Refresh watchdog only while the
+            // previously accepted RUN is active.
+
+            motorLastValidCommandUs = micros();
+        }
+
+        return;
+    }
+
+
+    // ====================================
+    // 9. PROCESS STOP COMMAND
+    // ====================================
+
+    if (incomingMode == SPI_MOTOR_MODE_STOP) {
+
+        motorDriverStop();
+
+        motorCommandRunning = false;
+
+
+        motorLastAcceptedSequence = incomingSequence;
+
+        motorLastAcceptedMode = incomingMode;
+
+        motorLastAcceptedForwardVelocity =
+            forwardVelocityMps;
+
+        motorLastAcceptedYawRate =
+            yawRateRadps;
+
+        motorCommandSequenceInitialized = true;
+
+        motorLastValidCommandUs = micros();
+
+        return;
+    }
+
+
+    // ====================================
+    // 10. ENABLE TB6612 FOR VALID RUN
+    // ====================================
+if (!motorDriverEnabled) {
+
+    motorDriverSetEnabled(true);
+}
+
+
+    // ====================================
+    // 11. EXECUTE DIFFERENTIAL DRIVE
+    // ====================================
+
+    if (!setDifferentialDriveCommand(
+            forwardVelocityMps,
+            yawRateRadps
+        )) {
+
+        motorDriverStop();
+
+        motorCommandRunning = false;
+
+        return;
+    }
+
+
+    // ====================================
+    // 12. RECORD ACCEPTED COMMAND
+    // ====================================
+
+    motorLastAcceptedSequence = incomingSequence;
+
+    motorLastAcceptedMode = incomingMode;
+
+    motorLastAcceptedForwardVelocity =
+        forwardVelocityMps;
+
+    motorLastAcceptedYawRate =
+        yawRateRadps;
+
+    motorCommandSequenceInitialized = true;
+
+    motorCommandRunning = true;
+
+    motorLastValidCommandUs = micros();
+}
+// ========================================
+// STAGE 3 — MOTOR COMMAND WATCHDOG
+// ========================================
+// ========================================
+// STAGE 4 — MOTOR COMMAND WATCHDOG
+// WITH SEQUENCE RESYNCHRONIZATION
+// ========================================
+
+void updateMotorCommandWatchdog() {
+
+    // No accepted motor command yet.
+
+    if (!motorCommandSequenceInitialized) {
+
+        return;
+    }
+
+
+    uint32_t nowUs = micros();
+
+
+    // Check freshness of the last valid command.
+
+    if (
+        (uint32_t)(
+            nowUs - motorLastValidCommandUs
+        ) >= MOTOR_COMMAND_TIMEOUT_US
+    ) {
+
+        // Stop physical motor output.
+
+        motorDriverStop();
+
+
+        motorCommandRunning = false;
+
+
+        // Allow a new UNO sequence after
+        // communication timeout or board restart.
+
+        motorCommandSequenceInitialized = false;
+    }
+}
+// ========================================
+// IR SENSOR DIAGNOSTICS — ARMING DEBUG
+// Prints once per second
+// ========================================
+
+void printIRArmingDiagnostics() {
+
+    static uint32_t lastDiagnosticUs = 0;
+
+    uint32_t nowUs = micros();
+
+    if (
+        (uint32_t)(nowUs - lastDiagnosticUs)
+        < 1000000UL
+    ) {
+        return;
+    }
+
+    lastDiagnosticUs = nowUs;
+
+
+    // Reconstruct the exact telemetry status flags.
+
+    uint8_t flags = 0;
+
+    if (irSensorDataHealthy)    flags |= (1U << 0);
+    if (irCalibrationValid)     flags |= (1U << 1);
+    if (irMeasurementValid)     flags |= (1U << 2);
+    if (irLinePositionValid)    flags |= (1U << 3);
+    if (irPositionSupportValid) flags |= (1U << 4);
+    if (irPatternAmbiguous)     flags |= (1U << 5);
+    if (irPathEventLatched)     flags |= (1U << 6);
+    if (irActiveJunction.active) flags |= (1U << 7);
+
+
+    // Convert combined confidence into the
+    // exact 8-bit format sent to the UNO.
+
+    uint16_t confidence = irCombinedConfidence;
+
+    if (confidence > 1000) {
+        confidence = 1000;
+    }
+
+    uint8_t confidence8 =
+
+        (uint8_t)(
+            ((uint32_t)confidence * 255UL + 500UL)
+            / 1000UL
+        );
+
+
+    // ====================================
+    // MAIN SENSOR STATUS
+    // ====================================
+
+    Serial.print(F("IRDIAG CAL="));
+    Serial.print(irCalibrationValid);
+
+    Serial.print(F(" HEALTH="));
+    Serial.print(irSensorDataHealthy);
+
+    Serial.print(F(" FAULT=0x"));
+    Serial.print(irSensorFaultMask, HEX);
+
+    Serial.print(F(" STATE="));
+    Serial.print((uint8_t)irLineState);
+
+    Serial.print(F(" CONF8="));
+    Serial.print(confidence8);
+
+    Serial.print(F(" FLAGS=0x"));
+    Serial.print(flags, HEX);
+
+    Serial.print(F(" MASK=0x"));
+    Serial.print(irCurrentSensorMask, HEX);
+
+    Serial.print(F(" POS="));
+    Serial.print(irLinePositionUm);
+
+    Serial.print(F(" VALID="));
+    Serial.print(irMeasurementValid);
+
+    Serial.print(F(" SUPPORT="));
+    Serial.print(irPositionSupportValid);
+
+    Serial.print(F(" AMBIG="));
+    Serial.print(irPatternAmbiguous);
+
+    Serial.print(F(" EVENT="));
+    Serial.print(irPathEventLatched);
+
+    Serial.print(F(" JUNCTION="));
+    Serial.print(irActiveJunction.active);
+
+    Serial.print(F(" DEADEND="));
+    Serial.println((uint8_t)irDeadEndRecoveryState);
+
+
+    // ====================================
+    // INDIVIDUAL SENSOR READINGS
+    // ====================================
+
+    Serial.print(F("RAW/NORM "));
+
+    for (
+        uint8_t i = 0;
+        i < IR_SENSOR_COUNT;
+        i++
+    ) {
+
+        Serial.print(F("S"));
+        Serial.print(i + 1);
+
+        Serial.print('=');
+
+        Serial.print(irRaw[i]);
+
+        Serial.print('/');
+
+        Serial.print(irNormalized[i]);
+
+        Serial.print(' ');
+    }
+
+    Serial.println();
+}
+void setup() {
+    Serial.begin(115200);
+ initializeMotorDriver();
+    loadIRCalibrationFromEEPROM();
+    lastIRSampleUs = micros();
+    lastIRPrintUs = lastIRSampleUs;
+
+    Serial.println(F("Meshmerize Nano IR firmware ready."));
+    Serial.println(F("IR acquisition: 100 Hz"));
+// ========================================
+// INITIALIZE HARDWARE SPI SLAVE
+// ========================================
+
+// Hardware SS: D10
+pinMode(10, INPUT_PULLUP);
+
+// MOSI: D11
+pinMode(11, INPUT);
+
+// MISO: D12
+pinMode(12, OUTPUT);
+
+// SCK: D13
+pinMode(13, INPUT);
+
+
+// Enable SPI and SPI interrupt.
+// Default configuration:
+// Slave mode
+// Mode 0
+// MSB first
+
+SPCR = _BV(SPE) | _BV(SPIE);
+
+SPSR = 0;
+
+// Idle byte preloaded for the first transfer
+SPDR = 0x00;
+
+// Pin-change interrupt on D10 (PB2 = PCINT2)
+PCMSK0 |= _BV(PCINT2);
+PCIFR  |= _BV(PCIF0);
+PCICR  |= _BV(PCIE0);
+
+sei();
+
+Serial.println(F("Nano SPI slave initialized."));
+}
+
+void loop() {
+
+    processReceivedSPICommandFrame();
+     // Stage 3 motor-command processing.
+    processReceivedMotorCommandFrame();
+
+
+    // Stage 3 stale-command protection.
+    updateMotorCommandWatchdog();
+
+    handleIRCalibrationSerial();
+     updateMotorBenchPulse();
+     uint32_t nowUs = micros();
+
+    if ((uint32_t)(nowUs - lastIRSampleUs) >=
+        IR_SAMPLE_PERIOD_US) {
+
+        lastIRSampleUs = nowUs;
+
+  
+        // ===============// ==========================================
+// MAJOR 2 — COMPLETE IR PROCESSING CYCLE
+// ==========================================
+
+// 1. Acquire six raw sensor readings
+acquireIRRaw();
+// 2. Check raw sensor electrical health
+updateIRSensorHealth();
+
+// 2. Normalize using stored EEPROM calibration
+bool normalizationValid = normalizeIRReadings();
+
+// ==========================================
+// CURRENT SIX-SENSOR ACTIVATION MASK
+// ==========================================
+
+irCurrentSensorMask = 0;
+
+if (normalizationValid) {
+
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+        if (irNormalized[i] > IR_LINE_ACTIVE_THRESHOLD) {
+
+            irCurrentSensorMask |= (1U << i);
+        }
+    }
+}
+// ==========================================
+// DERIVE SPATIAL SENSOR EVIDENCE
+// ==========================================
+
+// IR1 and IR2: Left lateral
+irLeftLateralEvidence =
+    (irCurrentSensorMask & 0x03U) != 0;
+
+// IR3: Front centre
+irFrontCenterEvidence =
+    (irCurrentSensorMask & 0x04U) != 0;
+
+// IR4: Rear centre
+irRearCenterEvidence =
+    (irCurrentSensorMask & 0x08U) != 0;
+
+// IR5 and IR6: Right lateral
+irRightLateralEvidence =
+    (irCurrentSensorMask & 0x30U) != 0;
+// ==========================================
+// DERIVE SPATIAL SENSOR EVIDENCE
+// ==========================================
+
+// IR1 and IR2: Left side
+irLeftLateralEvidence =
+    (irCurrentSensorMask & 0x03U) != 0;
+
+// IR3: Front centre
+irFrontCenterEvidence =
+    (irCurrentSensorMask & 0x04U) != 0;
+
+// IR4: Rear centre
+irRearCenterEvidence =
+    (irCurrentSensorMask & 0x08U) != 0;
+
+// IR5 and IR6: Right side
+irRightLateralEvidence =
+    (irCurrentSensorMask & 0x30U) != 0;
+// 3. Calculate line position
+if (normalizationValid) {
+
+    estimateIRLinePosition();
+
+}
+
+else {
+
+    // Invalidate all position estimates
+
+    irLinePositionValid = false;
+
+    irLinePositionUm = 0;
+
+    irLineTotalWeight = 0;
+
+    irLongitudinalBalanceUm = 0;
+
+    irCenterPairDifference = 0;
+
+    irCenterPairConfirmed = false;
+}
+// Calculate current signal-strength confidence
+calculateIRSignalConfidence();
+// Calculate spatial-consistency confidence
+calculateIRSpatialConfidence();
+detectIRPatternAmbiguity();
+// Calculate IR3-IR4 consistency confidence
+calculateIRCentralPairConfidence();
+// Calculate IR3-IR4 consistency confidence
+// 4. Prepare existing SPI packet
+// (Still transmitting raw readings)
+// Calculate combined calibration quality
+calculateIRCalibrationConfidence();
+
+// Calculate final IR confidence
+calculateIRCombinedConfidence();
+// ==========================================
+// STEP 3 — UPDATE LINE STATE
+// ==========================================
+// Update path-event perception using the
+// previous accepted line state and current mask.
+updateIRJunctionCandidate(
+    normalizationValid &&
+    irCalibrationValid &&
+    irSensorDataHealthy
+);
+finalizeIRJunctionClassification();
+updateIRPathEvent(
+    normalizationValid &&
+    irCalibrationValid &&
+    irSensorDataHealthy
+);
+updateIRJunctionAvailableExits();
+updateIRJunctionType();
+irJunctionSelectedDirection =
+    selectIRJunctionDirection(irJunctionAvailableExits);
+    captureConfirmedPathEventInJunctionMemory();
+    static bool prevJunctionActive = false;
+if (irActiveJunction.active && !prevJunctionActive) {
+    Serial.print(F("JUNCTION LATCHED src="));
+    Serial.print((uint8_t)irActiveJunction.source);   // 1=all-white pattern, 2=path event
+    Serial.print(F(" mask=0x"));
+    Serial.print(irCurrentSensorMask, HEX);
+    Serial.print(F(" raw="));
+    for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) { Serial.print(irRaw[i]); Serial.print(' '); }
+    Serial.print(F(" cmdRunning="));
+    Serial.println(motorCommandRunning);
+}
+prevJunctionActive = irActiveJunction.active;
+    // ==========================================
+// STORE LSRB DECISION IN JUNCTION MEMORY
+// ==========================================
+
+if (
+    irActiveJunction.active &&
+    irActiveJunction.lifecycle ==
+        IR_JUNCTION_LIFECYCLE_CLASSIFIED &&
+    irJunctionState ==
+        IR_JUNCTION_STATE_DECISION_LATCHED &&
+    irJunctionSelectedDirection !=
+        IR_JUNCTION_EXIT_NONE
+) {
+
+    // Preserve the selected direction
+    irActiveJunction.selectedDirection =
+        irJunctionSelectedDirection;
+
+    // Record decision timestamp
+    irActiveJunction.decisionAtUs = micros();
+
+    // Advance junction lifecycle
+    irActiveJunction.lifecycle =
+        IR_JUNCTION_LIFECYCLE_DECISION_READY;
+}
+irLineState = classifyIRLineState();
+updateIRDeadEndDetection(
+    normalizationValid &&
+    irCalibrationValid &&
+    irSensorDataHealthy
+);
+updateIRDeadEndReacquisition(
+    normalizationValid &&
+    irCalibrationValid &&
+    irSensorDataHealthy
+);
+// Store latest perception state in rolling history
+storeIRHistory();
+// Calculate historical line-position trend
+updateIRPositionTrend();
+// ==========================================
+// STEP 4 — AUTOMATIC LINE HISTORY RETRIEVAL
+// ==========================================
+
+// Retrieve historical guidance only when
+// the current IR measurement is invalid.
+
+if (!irMeasurementValid) {
+
+    retrieveLastValidIRObservation();
+
+}
+else {
+
+    // Current measurement is valid.
+    // Historical recovery information is unnecessary.
+
+    irHistoryValidAvailable = false;
+}
+// New ambiguity detection
+
+prepareIRTransmissionPacket();
+
+
+// 5. Mark acquisition cycle complete
+printIRArmingDiagnostics();
+irSampleAvailable = true;
+#if 0  // Disable verbose diagnostics during SPI operation
+// ==========================================
+// STEP 4 — LINE POSITION DIAGNOSTICS
+// ==========================================
+
+// Print at the existing 10 Hz diagnostic rate
+
+if ((uint32_t)(nowUs - lastIRPrintUs) >=
+    IR_PRINT_PERIOD_US) {
+
+    lastIRPrintUs = nowUs;
+
+    Serial.println(F("===== IR POSITION ESTIMATION ====="));
+
+    Serial.print(F("Position (um): "));
+    Serial.println(irLinePositionUm);
+
+    Serial.print(F("Longitudinal Balance (um): "));
+    Serial.println(irLongitudinalBalanceUm);
+
+    Serial.print(F("Total Weight: "));
+    Serial.println(irLineTotalWeight);
+// ==========================================
+// SIGNAL-STRENGTH CONFIDENCE DIAGNOSTICS
+// ==========================================
+
+Serial.print(F("Signal Confidence: "));
+Serial.print(irSignalConfidence);
+Serial.println(F("/1000"));
+
+Serial.print(F("Active Sensor Count: "));
+Serial.print(irActiveSensorCount);
+Serial.print(F("Spatial Confidence: "));
+Serial.print(irSpatialConfidence);
+Serial.println(F("/1000"));
+
+Serial.print(F("Active Columns: "));
+Serial.print(irActiveColumnCount);
+Serial.println(F("/5"));
+Serial.print(F("Position Support Valid: "));
+Serial.println(
+    irPositionSupportValid ? F("YES") : F("NO")
+);
+Serial.print(F("Active Clusters: "));
+Serial.println(irActiveClusterCount);
+Serial.println(F("/6"));
+    Serial.print(F("Central Pair Confirmed: "));
+    Serial.println(irCenterPairConfirmed ? F("YES") : F("NO"));
+Serial.print(F("Central Pair Confidence: "));
+Serial.print(F("Pattern Ambiguous: "));
+Serial.println(
+    irPatternAmbiguous ? F("YES") : F("NO")
+);
+
+Serial.print(F("Measurement Valid: "));
+Serial.println(
+    irMeasurementValid ? F("YES") : F("NO")
+);
+// ==========================================
+// STEP 7 — FINAL CONFIDENCE DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== FINAL IR CONFIDENCE ====="));
+
+Serial.print(F("Calibration Confidence: "));
+Serial.print(irCalibrationConfidence);
+Serial.println(F("/1000"));
+
+Serial.print(F("Signal Confidence: "));
+Serial.print(irSignalConfidence);
+Serial.println(F("/1000"));
+
+Serial.print(F("Spatial Confidence: "));
+Serial.print(irSpatialConfidence);
+Serial.println(F("/1000"));
+
+Serial.print(F("Central Pair Confidence: "));
+
+if (irCentralPairConfidenceValid) {
+    Serial.print(irCentralPairConfidence);
+    Serial.println(F("/1000"));
+}
+else {
+    Serial.println(F("N/A"));
+}
+
+Serial.print(F("Combined IR Confidence: "));
+Serial.print(irCombinedConfidence);
+Serial.println(F("/1000"));
+
+Serial.print(F("Pattern Ambiguous: "));
+Serial.println(
+    irPatternAmbiguous ? F("YES") : F("NO")
+);
+
+Serial.print(F("Measurement Valid: "));
+Serial.println(
+    irMeasurementValid ? F("YES") : F("NO")
+);
+
+Serial.println(F("=============================="));
+if (irCentralPairConfidenceValid) {
+
+    Serial.print(irCentralPairConfidence);
+    Serial.println(F("/1000"));
+}
+else {
+
+    Serial.println(F("N/A"));
+}
+    Serial.print(F("IR3 - IR4 Difference: "));
+    Serial.println(irCenterPairDifference);
+
+    Serial.print(F("Position Valid: "));
+    Serial.println(irLinePositionValid ? F("YES") : F("NO"));
+
+    Serial.println(F("=================================="));
+    Serial.print(F("Calibration Confidence: "));
+Serial.println(irCalibrationConfidence);
+
+Serial.print(F("Signal Confidence: "));
+Serial.println(irSignalConfidence);
+
+Serial.print(F("Spatial Confidence: "));
+Serial.println(irSpatialConfidence);
+
+Serial.print(F("Central Pair Confidence: "));
+
+if (irCentralPairConfidenceValid) {
+    Serial.println(irCentralPairConfidence);
+}
+else {
+    Serial.println(F("N/A"));
+}
+
+Serial.print(F("COMBINED IR CONFIDENCE: "));
+Serial.print(irCombinedConfidence);
+Serial.println(F("/1000"));
+
+Serial.print(F("MEASUREMENT VALID: "));
+Serial.println(irMeasurementValid ? F("YES") : F("NO"));
+// ==========================================
+// LINE STATE DIAGNOSTICS
+// ==========================================
+
+Serial.print(F("LINE STATE: "));
+
+
+switch (irLineState) {
+    case IR_STATE_SENSOR_FAULT:
+    Serial.println(F("SENSOR FAULT"));
+        break;
+    case IR_STATE_CALIBRATION_INVALID:
+        Serial.println(F("CALIBRATION INVALID"));
+        break;
+
+    case IR_STATE_LINE_LOST:
+        Serial.println(F("LINE LOST"));
+        break;
+
+    case IR_STATE_INSUFFICIENT_SUPPORT:
+        Serial.println(F("INSUFFICIENT SUPPORT"));
+        break;
+
+    case IR_STATE_AMBIGUOUS:
+        Serial.println(F("AMBIGUOUS PATTERN"));
+        break;
+
+    case IR_STATE_POSITION_INVALID:
+        Serial.println(F("POSITION INVALID"));
+        break;
+
+    case IR_STATE_CENTERED:
+        Serial.println(F("CENTERED"));
+        break;
+
+    case IR_STATE_LINE_LEFT:
+        Serial.println(F("LINE LEFT"));
+        break;
+
+    case IR_STATE_LINE_RIGHT:
+        Serial.println(F("LINE RIGHT"));
+        break;
+
+    case IR_STATE_LINE_LOSS_PENDING:
+    Serial.println(F("LINE LOSS PENDING"));
+        break;
+    default:
+        Serial.println(F("UNKNOWN"));
+        break;
+}
+// ==========================================
+// DEAD-END RECOVERY DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== DEAD-END RECOVERY ====="));
+
+Serial.print(F("Recovery State: "));
+
+switch (irDeadEndRecoveryState) {
+
+    case IR_DEAD_END_IDLE:
+        Serial.println(F("IDLE"));
+        break;
+
+    case IR_DEAD_END_CONFIRMED:
+        Serial.println(F("DEAD END CONFIRMED"));
+        break;
+
+    case IR_DEAD_END_REVERSE_SEARCH:
+        Serial.println(F("REVERSE SEARCH"));
+        break;
+
+    case IR_DEAD_END_LINE_REACQUIRED:
+        Serial.println(F("LINE REACQUIRED"));
+        break;
+
+    case IR_DEAD_END_U_TURN:
+        Serial.println(F("U-TURN"));
+        break;
+
+    case IR_DEAD_END_COMPLETE:
+        Serial.println(F("COMPLETE"));
+        break;
+
+    default:
+        Serial.println(F("UNKNOWN"));
+        break;
+}
+
+Serial.print(F("Detection Armed: "));
+Serial.println(
+    irDeadEndDetectionArmed ? F("YES") : F("NO")
+);
+
+Serial.print(F("Dead-End Loss Count: "));
+Serial.println(irDeadEndLineLossCount);
+
+Serial.print(F("Reacquisition Count: "));
+Serial.println(irDeadEndReacquireCount);
+
+Serial.println(F("=============================="));
+// ==========================================
+// RAW AND NORMALIZED SENSOR READINGS
+// ==========================================
+
+Serial.println(F("===== RAW / NORMALIZED ====="));
+
+for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+    Serial.print(F("IR"));
+    Serial.print(i + 1);
+
+    Serial.print(F(" | RAW: "));
+    Serial.print(irRaw[i]);
+
+    Serial.print(F(" | NORMALIZED: "));
+    Serial.println(irNormalized[i]);
+}
+
+Serial.println(F("============================"));
+// ==========================================
+// HISTORICAL POSITION TREND DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== POSITION TREND ====="));
+
+Serial.print(F("Trend Valid: "));
+Serial.println(
+    irPositionTrendValid ? F("YES") : F("NO")
+);
+
+Serial.print(F("Valid Trend Samples: "));
+Serial.print(irPositionTrendSampleCount);
+Serial.print(F("/"));
+Serial.println(IR_TREND_WINDOW_SAMPLES);
+
+if (irPositionTrendValid) {
+
+    Serial.print(F("Position Trend: "));
+    Serial.print(
+        irPositionTrendUmPerSecond / 1000.0f,
+        3
+    );
+    Serial.println(F(" mm/s"));
+
+    if (irPositionTrendUmPerSecond > 0.0f) {
+        Serial.println(F("Trend Direction: TOWARDS IR6"));
+    }
+
+    else if (irPositionTrendUmPerSecond < 0.0f) {
+        Serial.println(F("Trend Direction: TOWARDS IR1"));
+    }
+
+    else {
+        Serial.println(F("Trend Direction: STABLE"));
+    }
+}
+
+else {
+    Serial.println(F("Trend unavailable: insufficient observations"));
+}
+// ==========================================
+// PATH EVENT STATE DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== PATH EVENT STATUS ====="));
+// ===== JUNCTION DECISION STATUS =====
+
+Serial.println(F("===== JUNCTION DECISION ====="));
+
+Serial.print(F("Junction Type: "));
+
+switch (irJunctionType) {
+    case IR_JUNCTION_NONE:
+        Serial.println(F("NONE"));
+        break;
+
+    case IR_JUNCTION_CORNER:
+        Serial.println(F("CORNER"));
+        break;
+
+    case IR_JUNCTION_T:
+        Serial.println(F("T-JUNCTION"));
+        break;
+
+    case IR_JUNCTION_CROSS:
+        Serial.println(F("CROSS"));
+        break;
+
+    default:
+        Serial.println(F("UNKNOWN"));
+        break;
+}
+
+// ==========================================
+// JUNCTION STATE MACHINE DIAGNOSTICS
+// ==========================================
+
+Serial.print(F("Junction State: "));
+
+switch (irJunctionState) {
+
+    case IR_JUNCTION_STATE_NONE:
+        Serial.println(F("NONE"));
+        break;
+
+    case IR_JUNCTION_STATE_CANDIDATE:
+        Serial.println(F("CANDIDATE"));
+        break;
+
+    case IR_JUNCTION_STATE_OVERRUN:
+        Serial.println(F("OVERRUN"));
+        break;
+
+    case IR_JUNCTION_STATE_T_CONFIRMED:
+        Serial.println(F("T CONFIRMED"));
+        break;
+
+    case IR_JUNCTION_STATE_CROSS_CONFIRMED:
+        Serial.println(F("CROSS CONFIRMED"));
+        break;
+
+    case IR_JUNCTION_STATE_DECISION_LATCHED:
+        Serial.println(F("DECISION LATCHED"));
+        break;
+
+    default:
+        Serial.println(F("UNKNOWN"));
+        break;
+}
+
+// ==========================================
+// ACTIVE JUNCTION MEMORY DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== ACTIVE JUNCTION MEMORY ====="));
+
+Serial.print(F("Record Active: "));
+Serial.println(irActiveJunction.active ? F("YES") : F("NO"));
+
+if (irActiveJunction.active) {
+
+    Serial.print(F("Junction ID: "));
+    Serial.println(irActiveJunction.junctionId);
+
+    Serial.print(F("Record Source: "));
+    Serial.println((uint8_t)irActiveJunction.source);
+
+    Serial.print(F("Path Event: "));
+    Serial.println((uint8_t)irActiveJunction.pathEvent);
+
+    Serial.print(F("Stored Junction Type: "));
+    Serial.println((uint8_t)irActiveJunction.junctionType);
+
+    Serial.print(F("Stored Entry Mask: 0x"));
+    Serial.println(irActiveJunction.entryMask, HEX);
+
+    Serial.print(F("Stored Capture Mask: 0x"));
+    Serial.println(irActiveJunction.captureMask, HEX);
+
+    Serial.print(F("Stored Available Exits: 0x"));
+    Serial.println(irActiveJunction.availableExits, HEX);
+
+    Serial.print(F("Stored Selected Direction: "));
+    Serial.println((uint8_t)irActiveJunction.selectedDirection);
+
+    Serial.print(F("Lifecycle: "));
+    Serial.println((uint8_t)irActiveJunction.lifecycle);
+
+    Serial.print(F("Recovery Required: "));
+    Serial.println(irActiveJunction.recoveryRequired ? F("YES") : F("NO"));
+
+    Serial.print(F("Turn Command Sent: "));
+    Serial.println(irActiveJunction.turnCommandSent ? F("YES") : F("NO"));
+
+    Serial.print(F("Turn Execution Complete: "));
+    Serial.println(irActiveJunction.turnExecutionComplete ? F("YES") : F("NO"));
+
+    Serial.print(F("Completion Acknowledged: "));
+    Serial.println(irActiveJunction.completionAcknowledged ? F("YES") : F("NO"));
+}
+
+Serial.println(F("=================================="));
+Serial.print(F("Junction Candidate Count: "));
+Serial.println(irJunctionCandidateCount);
+
+Serial.print(F("Junction Line Loss Count: "));
+Serial.println(irJunctionLineLossCount);
+
+Serial.print(F("Junction Straight Reacquire Count: "));
+Serial.println(irJunctionStraightReacquireCount);
+
+Serial.print(F("Junction Capture Mask: 0x"));
+Serial.println(irJunctionCaptureMask, HEX);
+
+Serial.print(F("Junction Entry Mask: 0x"));
+Serial.println(irJunctionEntryMask, HEX);
+Serial.print(F("Available Exits: 0x"));
+Serial.println(irJunctionAvailableExits, HEX);
+
+Serial.print(F("Selected Direction: "));
+
+switch (irJunctionSelectedDirection) {
+    case IR_JUNCTION_EXIT_LEFT:
+        Serial.println(F("LEFT"));
+        break;
+
+    case IR_JUNCTION_EXIT_STRAIGHT:
+        Serial.println(F("STRAIGHT"));
+        break;
+
+    case IR_JUNCTION_EXIT_RIGHT:
+        Serial.println(F("RIGHT"));
+        break;
+
+    default:
+        Serial.println(F("NONE"));
+        break;
+}
+
+Serial.println(F("=============================="));
+Serial.print(F("Current Event: "));
+
+switch (irPathEvent) {
+
+    case IR_PATH_EVENT_NONE:
+        Serial.println(F("NONE"));
+        break;
+
+    case IR_PATH_EVENT_STRAIGHT_RIGHT_CANDIDATE:
+        Serial.println(F("STRAIGHT + RIGHT CANDIDATE"));
+        break;
+
+    case IR_PATH_EVENT_RIGHT_TURN_CONFIRMED:
+        Serial.println(F("RIGHT TURN CONFIRMED"));
+        break;
+    case IR_PATH_EVENT_STRAIGHT_RIGHT_CONFIRMED:
+    Serial.println(F("STRAIGHT + RIGHT CONFIRMED"));
+    break;
+    case IR_PATH_EVENT_LEFT_AVAILABLE_CANDIDATE:
+        Serial.println(F("LEFT CANDIDATE"));
+        break;
+
+    case IR_PATH_EVENT_LEFT_AVAILABLE_CONFIRMED:
+        Serial.println(F("LEFT TURN CONFIRMED"));
+        break;
+
+    default:
+        Serial.println(F("UNKNOWN"));
+        break;
+}
+
+Serial.print(F("Current Mask: 0x"));
+Serial.println(irCurrentSensorMask, HEX);
+
+Serial.print(F("Previous Mask: 0x"));
+Serial.println(irPreviousSensorMask, HEX);
+
+Serial.print(F("Candidate Start Mask: 0x"));
+Serial.println(irPathCandidateStartMask, HEX);
+// Candidate timeout status
+Serial.print(F("Candidate Timed Out: "));
+Serial.println(
+    irPathCandidateTimedOut ? F("YES") : F("NO")
+);
+
+// Candidate re-arming status
+Serial.print(F("Candidate Rearm Required: "));
+Serial.println(
+    irPathCandidateRearmRequired ? F("YES") : F("NO")
+);
+
+// Previously expired candidate
+Serial.print(F("Expired Candidate Mask: 0x"));
+Serial.println(irPathExpiredCandidateMask, HEX);
+Serial.print(F("Event Capture Mask: 0x"));
+Serial.println(irPathEventCaptureMask, HEX);
+
+Serial.print(F("Event Latched: "));
+Serial.println(irPathEventLatched ? F("YES") : F("NO"));
+
+Serial.print(F("Previous Mask Valid: "));
+Serial.println(
+    irPreviousSensorMaskValid ? F("YES") : F("NO")
+);
+
+if (irPathEvent == IR_PATH_EVENT_LEFT_AVAILABLE_CANDIDATE ||
+    irPathEvent == IR_PATH_EVENT_STRAIGHT_RIGHT_CANDIDATE) {
+
+    Serial.print(F("Candidate Age (ms): "));
+
+    Serial.println(
+        (uint32_t)(micros() - irPathCandidateStartedUs) / 1000UL
+    );
+}
+
+else if (irPathEventLatched) {
+
+    Serial.print(F("Event Age (ms): "));
+
+    Serial.println(
+        (uint32_t)(micros() - irPathEventTimestampUs) / 1000UL
+    );
+}
+
+Serial.println(F("=============================="));
+Serial.println(F("=========================="));
+}
+Serial.print(F("SENSOR DATA HEALTH: "));
+Serial.println(
+    irSensorDataHealthy ? F("HEALTHY") : F("FAULT")
+);
+
+Serial.print(F("SENSOR FAULT MASK: "));
+Serial.println(irSensorFaultMask, BIN);
+// ==========================================
+// STEP 6 — STATE TRANSITION DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== STATE TRANSITION ====="));
+
+Serial.print(F("Current State ID: "));
+Serial.println((uint8_t)irLineState);
+
+Serial.print(F("Candidate State ID: "));
+Serial.println((uint8_t)irCandidateLineState);
+
+Serial.print(F("Confirmation Progress: "));
+Serial.print(irCandidateStateCount);
+Serial.print('/');
+Serial.println(IR_STATE_CONFIRM_SAMPLES);
+
+Serial.print(F("Enter Threshold (um): "));
+Serial.println(IR_POSITION_ENTER_THRESHOLD_UM);
+
+Serial.print(F("Exit Threshold (um): "));
+Serial.println(IR_POSITION_EXIT_THRESHOLD_UM);
+
+Serial.println(F("============================"));// ==========================================
+// TEMPORAL MEMORY DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== IR HISTORY ====="));
+
+Serial.print(F("History Entries: "));
+Serial.println(irHistoryCount);
+
+Serial.print(F("History Write Index: "));
+Serial.println(irHistoryWriteIndex);
+
+if (!irMeasurementValid) {
+
+    if (irHistoryValidAvailable) {
+
+        Serial.println(F("PREVIOUS VALID OBSERVATION FOUND"));
+
+        Serial.print(F("Previous Position (um): "));
+        Serial.println(irHistoryLastValidPositionUm);
+
+        Serial.print(F("Previous State ID: "));
+        Serial.println((uint8_t)irHistoryLastValidState);
+
+        Serial.print(F("Previous Confidence: "));
+        Serial.println(irHistoryLastValidConfidence);
+
+        Serial.print(F("Observation Age (ms): "));
+        Serial.println(irHistoryLastValidAgeMs);
+    }
+
+    else {
+
+        Serial.println(F("NO VALID HISTORY AVAILABLE"));
+    }
+}
+
+else {
+
+    Serial.println(F("CURRENT IR MEASUREMENT VALID"));
+}
+
+Serial.println(F("======================"));
+Serial.print(F("CONSECUTIVE LINE LOSS: "));
+Serial.print(irConsecutiveLineLossCount);
+Serial.print(F("/"));
+Serial.println(IR_LINE_LOSS_CONFIRM_SAMPLES);
+// ==========================================
+// STEP 6 — DUAL-LAYER MEMORY DIAGNOSTICS
+// ==========================================
+
+Serial.println(F("===== TEMPORAL MEMORY ====="));
+
+// Layer 1: Circular history
+Serial.print(F("History Entries: "));
+Serial.println(irHistoryCount);
+
+Serial.print(F("Write Index: "));
+Serial.println(irHistoryWriteIndex);
+
+
+// Layer 2: Persistent last valid observation
+Serial.print(F("Last Valid Stored: "));
+Serial.println(
+    irLastValidObservationStored ? F("YES") : F("NO")
+);
+
+if (irHistoryValidAvailable) {
+
+    Serial.print(F("Previous Position (um): "));
+    Serial.println(irHistoryLastValidPositionUm);
+
+    Serial.print(F("Previous State ID: "));
+    Serial.println((uint8_t)irHistoryLastValidState);
+
+    Serial.print(F("Original Confidence: "));
+    Serial.println(irHistoryOriginalConfidence);
+
+    Serial.print(F("Recovery Confidence: "));
+    Serial.println(irHistoryLastValidConfidence);
+
+    Serial.print(F("Observation Age (ms): "));
+    Serial.println(irHistoryLastValidAgeMs);
+
+    Serial.print(F("Observation Fresh: "));
+    Serial.println(
+        irHistoryObservationFresh ? F("YES") : F("NO")
+    );
+}
+
+else if (!irMeasurementValid) {
+
+    Serial.println(F("NO VALID HISTORICAL OBSERVATION"));
+}
+
+else {
+
+    Serial.println(F("CURRENT MEASUREMENT VALID"));
+}
+
+Serial.println(F("==========================="));
+//   =========================
+// IR NORMALISATION DIAGNOSTICS
+// ========================================
+
+if ((uint32_t)(nowUs - lastIRPrintUs) >=
+    IR_PRINT_PERIOD_US) {
+
+    lastIRPrintUs = nowUs;
+
+    if (irCalibrationValid) {
+
+        Serial.print(F("RAW/NORMALIZED: "));
+
+        for (uint8_t i = 0; i < IR_SENSOR_COUNT; i++) {
+
+            Serial.print(F("S"));
+            Serial.print(i + 1);
+
+            Serial.print('=');
+            Serial.print(irRaw[i]);
+
+            Serial.print('/');
+            Serial.print(irNormalized[i]);
+
+            Serial.print(F("  "));
+        }
+
+        Serial.println();
+    }
+
+    else {
+
+        Serial.println(
+            F("NORMALIZATION INVALID: CHECK EEPROM CALIBRATION")
+        );
+    }
+}
+#endif
+}
+
+#if SPI_DEBUG
+    static uint32_t dbgT = 0;
+
+    if (millis() - dbgT > 500) {
+
+        dbgT = millis();
+
+        Serial.print(F("ISR count: "));
+        Serial.print(spiIsrCount);
+        Serial.print(F(" SS: "));
+        Serial.println(digitalRead(10));
+    }
+#endif
+}
